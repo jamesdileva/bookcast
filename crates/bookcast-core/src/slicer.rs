@@ -1,0 +1,800 @@
+//! Episode slicer (architecture §4.2, Sprint 1).
+//!
+//! Rules implemented:
+//! 1. Never cross a chapter boundary, except merging a tiny body chapter
+//!    (`< 0.35·T` words) with its neighbour (preset modes only).
+//! 2. A chapter/group of `W ≤ 1.35·T` words is one episode.
+//! 3. Otherwise try `k ∈ {k₀−1, k₀, k₀+1}` (`k₀ ≈ W/T`) and choose **all** cut
+//!    points of the chapter together via dynamic programming (no tiny tail).
+//!    Cost per plan = Σ((lenᵢ − W/k)/T)² + Σ cut penalties.
+//! 4. Cut penalties: scene break / subheading boundary `0`, ordinary
+//!    paragraph end `0.15`, linking-word opener / mid-dialogue `0.4`.
+//!    Cuts are only ever between blocks — never mid-sentence (blocks are
+//!    paragraphs; a single oversized paragraph is flagged `relaxed`, §4.2.6).
+//! 5. Parts should land in `0.65–1.35·T`; if no candidate plan achieves that,
+//!    relax and flag those episodes.
+//! 6. By-chapter mode splits only chapters over 40 minutes (6200 words).
+
+use crate::model::{
+    Block, CanonicalBook, EpisodePlan, EpisodePlanItem, SectionKind, WORDS_PER_MIN,
+};
+
+/// Preset targets in words (§4.2 table: ~5 / ~9 / ~18 minutes).
+pub const PRESET_SHORT_WORDS: usize = 800;
+pub const PRESET_STANDARD_WORDS: usize = 1400;
+pub const PRESET_LONG_WORDS: usize = 2800;
+/// By-chapter split threshold: 40 minutes (§4.2 rule 7).
+pub const BY_CHAPTER_SPLIT_WORDS: usize = 40 * 155;
+
+const TINY_MERGE_FRACTION: f64 = 0.35;
+const KEEP_WHOLE_FRACTION: f64 = 1.35;
+const MIN_PART_FRACTION: f64 = 0.65;
+const MAX_PART_FRACTION: f64 = 1.35;
+/// DP transition window (part length bounds while searching cuts).
+const DP_MIN_FRACTION: f64 = 0.30;
+const DP_MAX_FRACTION: f64 = 1.75;
+
+const PENALTY_NATURAL: f64 = 0.0;
+const PENALTY_PARAGRAPH: f64 = 0.15;
+const PENALTY_LINKING_OR_DIALOGUE: f64 = 0.4;
+
+const LINKING_STARTERS: &[&str] = &[
+    "but",
+    "however",
+    "this",
+    "and",
+    "so",
+    "yet",
+    "still",
+    "meanwhile",
+    "then",
+    "now",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SliceMode {
+    /// Fixed target words per episode (presets or custom slider).
+    Preset { target_words: usize },
+    /// One episode per chapter; split only chapters over 40 minutes.
+    ByChapter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SliceOptions {
+    pub mode: SliceMode,
+    /// Include `front`/`back` sections in planning (default false, §4.1).
+    pub include_front_back: bool,
+}
+
+impl Default for SliceOptions {
+    fn default() -> Self {
+        SliceOptions {
+            mode: SliceMode::Preset {
+                target_words: PRESET_STANDARD_WORDS,
+            },
+            include_front_back: false,
+        }
+    }
+}
+
+/// One block flattened with its owning section (for group planning).
+#[derive(Clone, Copy)]
+struct FlatBlock<'a> {
+    section_index: usize,
+    block: &'a Block,
+}
+
+fn eligible_sections(
+    book: &CanonicalBook,
+    include_front_back: bool,
+) -> Vec<&crate::model::Section> {
+    book.sections
+        .iter()
+        .filter(|s| s.word_count() > 0 && (s.kind == SectionKind::Body || include_front_back))
+        .collect()
+}
+
+/// Group section indices for planning. Preset mode merges tiny sections
+/// (`< 0.35·T`) forward into the next section (or backward at the end);
+/// by-chapter mode keeps every section separate.
+fn group_sections(sections: &[&crate::model::Section], opts: SliceOptions) -> Vec<Vec<usize>> {
+    match opts.mode {
+        SliceMode::ByChapter => sections.iter().map(|s| vec![s.index]).collect(),
+        SliceMode::Preset { target_words } => {
+            let t = target_words as f64;
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut current: Vec<usize> = Vec::new();
+            let mut current_words = 0usize;
+            for s in sections {
+                current.push(s.index);
+                current_words += s.word_count();
+                if (current_words as f64) >= TINY_MERGE_FRACTION * t {
+                    groups.push(std::mem::take(&mut current));
+                    current_words = 0;
+                }
+            }
+            if !current.is_empty() {
+                if (current_words as f64) < TINY_MERGE_FRACTION * t {
+                    if let Some(last) = groups.last_mut() {
+                        last.extend(current);
+                    } else {
+                        groups.push(current);
+                    }
+                } else {
+                    groups.push(current);
+                }
+            }
+            groups
+        }
+    }
+}
+
+/// Penalty for cutting *before* `blocks[j]` (j in 1..n), or `None` if the
+/// cut is forbidden (before a scene-break block).
+fn cut_penalty(blocks: &[FlatBlock<'_>], j: usize) -> Option<f64> {
+    let next = blocks[j].block;
+    let prev = blocks[j - 1].block;
+    if next.is_scene_break() {
+        return None;
+    }
+    if next.is_subheading() || prev.is_scene_break() {
+        return Some(PENALTY_NATURAL);
+    }
+    if starts_with_linking_word(next) || continues_dialogue(prev, next) {
+        return Some(PENALTY_LINKING_OR_DIALOGUE);
+    }
+    Some(PENALTY_PARAGRAPH)
+}
+
+fn starts_with_linking_word(block: &Block) -> bool {
+    let Some(text) = block.text() else {
+        return false;
+    };
+    let first = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    LINKING_STARTERS
+        .iter()
+        .any(|w| first.eq_ignore_ascii_case(w))
+}
+
+fn continues_dialogue(prev: &Block, next: &Block) -> bool {
+    let (Some(prev_text), Some(next_text)) = (prev.text(), next.text()) else {
+        return false;
+    };
+    let prev_trim = prev_text.trim_end();
+    let ends_continuation = prev_trim.ends_with([',', ':', ';', '—', '–']);
+    let open_straight = prev_text.matches('"').count() % 2 == 1;
+    let open_curly = prev_text.matches('“').count() > prev_text.matches('”').count();
+    let next_opens_quote = next_text.starts_with(['"', '“']);
+    ends_continuation || open_straight || open_curly || next_opens_quote
+}
+
+struct CandidatePlan {
+    /// Inclusive-exclusive block ranges `[start, end)` per part.
+    parts: Vec<(usize, usize)>,
+    cost: f64,
+    all_in_range: bool,
+}
+
+/// DP: choose k-1 cut positions minimizing \u03a3((len_i \u2212 W/k)/T)\u00b2 + penalties.
+/// Returns None when the transition window admits no complete plan.
+fn dp_plan(
+    blocks: &[FlatBlock<'_>],
+    words: &[usize],
+    k: usize,
+    target: usize,
+) -> Option<CandidatePlan> {
+    let n = blocks.len();
+    let total: usize = words.iter().sum();
+    let t = target as f64;
+    let ideal = total as f64 / k as f64;
+
+    // prefix[j] = words of blocks[0..j]
+    let mut prefix = vec![0usize; n + 1];
+    for i in 0..n {
+        prefix[i + 1] = prefix[i] + words[i];
+    }
+    let part_cost = |j: usize, i: usize| -> f64 {
+        let len = (prefix[i] - prefix[j]) as f64;
+        let dev = (len - ideal) / t;
+        dev * dev
+    };
+
+    // dp[p][i], parent[p][i]. Transitions windowed to parts within
+    // [DP_MIN_FRACTION*T, DP_MAX_FRACTION*T] (zero-word parts excluded);
+    // j==0 (first part) may exceed the window so a single oversized block
+    // still yields a flagged-relaxed plan instead of no plan.
+    let inf = f64::INFINITY;
+    let mut dp = vec![vec![inf; n + 1]; k + 1];
+    let mut parent = vec![vec![usize::MAX; n + 1]; k + 1];
+    dp[0][0] = 0.0;
+    for p in 1..=k {
+        for i in 1..=n {
+            let mut j = i;
+            while j > 0 {
+                j -= 1;
+                let part_len = prefix[i] - prefix[j];
+                if part_len as f64 > DP_MAX_FRACTION * t && j > 0 {
+                    break; // longer parts as j decreases
+                }
+                if part_len == 0 {
+                    continue;
+                }
+                if (part_len as f64) < DP_MIN_FRACTION * t && j > 0 {
+                    continue;
+                }
+                if dp[p - 1][j] == inf {
+                    continue;
+                }
+                let pen = if j == 0 {
+                    0.0
+                } else {
+                    match cut_penalty(blocks, j) {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                };
+                let c = dp[p - 1][j] + part_cost(j, i) + pen;
+                if c < dp[p][i] {
+                    dp[p][i] = c;
+                    parent[p][i] = j;
+                }
+            }
+        }
+    }
+    if dp[k][n] == inf {
+        return None;
+    }
+    // Reconstruct.
+    let mut parts = Vec::with_capacity(k);
+    let mut end = n;
+    for pp in (1..=k).rev() {
+        let start = parent[pp][end];
+        if start == usize::MAX {
+            return None;
+        }
+        parts.push((start, end));
+        end = start;
+    }
+    parts.reverse();
+    let lo = MIN_PART_FRACTION * t;
+    let hi = MAX_PART_FRACTION * t;
+    let all_in_range = parts.iter().all(|&(a, b)| {
+        let len = (prefix[b] - prefix[a]) as f64;
+        len >= lo && len <= hi
+    });
+    Some(CandidatePlan {
+        parts,
+        cost: dp[k][n],
+        all_in_range,
+    })
+}
+
+/// Greedy fallback when DP's window admits nothing (e.g. one paragraph
+/// larger than the whole window): cut at the block boundary nearest each
+/// ideal multiple of W/k.
+fn greedy_plan(blocks_len: usize, words: &[usize], k: usize) -> Vec<(usize, usize)> {
+    let total: usize = words.iter().sum();
+    let ideal = total as f64 / k as f64;
+    let mut prefix = vec![0usize; blocks_len + 1];
+    for i in 0..blocks_len {
+        prefix[i + 1] = prefix[i] + words[i];
+    }
+    let mut parts = Vec::with_capacity(k);
+    let mut start = 0usize;
+    for p in 1..k {
+        let target = ideal * p as f64;
+        // boundary j in (start+1)..blocks_len minimizing |prefix[j]-target|
+        let mut best_j = start + 1;
+        let mut best_dev = f64::INFINITY;
+        for (j, &pj) in prefix.iter().enumerate().take(blocks_len).skip(start + 1) {
+            let dev = (pj as f64 - target).abs();
+            if dev < best_dev {
+                best_dev = dev;
+                best_j = j;
+            }
+        }
+        parts.push((start, best_j));
+        start = best_j;
+    }
+    parts.push((start, blocks_len));
+    parts
+}
+
+/// Plan one merged group (one chapter, or tiny-merged chapters).
+/// `by_chapter` switches the split rule to the absolute 40-minute cap
+/// (§4.2 rule 7) instead of the 1.35·T keep-whole rule.
+fn plan_group(
+    blocks: Vec<FlatBlock<'_>>,
+    target_words: usize,
+    title_base: &str,
+    groups_first_section: usize,
+    by_chapter: bool,
+    out: &mut Vec<EpisodePlanItem>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    let words: Vec<usize> = blocks.iter().map(|f| f.block.word_count()).collect();
+    let total: usize = words.iter().sum();
+    let t = target_words as f64;
+
+    let mut chosen: Vec<(usize, usize)> = Vec::new();
+    let mut chosen_relaxed = Vec::new(); // per-part relaxed flags
+
+    let keep_whole = if by_chapter {
+        total <= BY_CHAPTER_SPLIT_WORDS
+    } else {
+        (total as f64) <= KEEP_WHOLE_FRACTION * t
+    };
+    if keep_whole {
+        chosen.push((0, blocks.len()));
+        chosen_relaxed.push(total as f64 > MAX_PART_FRACTION * t);
+    } else {
+        let k0 = ((total as f64 / t).round() as usize).max(2);
+        let mut candidates: Vec<usize> = Vec::new();
+        for k in [k0.saturating_sub(1), k0, k0 + 1] {
+            if k >= 2 && !candidates.contains(&k) {
+                candidates.push(k);
+            }
+        }
+        let mut best_feasible: Option<CandidatePlan> = None;
+        let mut best_any: Option<CandidatePlan> = None;
+        for k in candidates {
+            if let Some(plan) = dp_plan(&blocks, &words, k, target_words) {
+                let replace_any = best_any.as_ref().is_none_or(|b| plan.cost < b.cost);
+                if replace_any {
+                    best_any = Some(CandidatePlan {
+                        parts: plan.parts.clone(),
+                        cost: plan.cost,
+                        all_in_range: plan.all_in_range,
+                    });
+                }
+                if plan.all_in_range {
+                    let replace_feasible =
+                        best_feasible.as_ref().is_none_or(|b| plan.cost < b.cost);
+                    if replace_feasible {
+                        best_feasible = Some(plan);
+                    }
+                }
+            }
+        }
+        let plan = best_feasible.or(best_any);
+        match plan {
+            Some(plan) => {
+                let lo = MIN_PART_FRACTION * t;
+                let hi = MAX_PART_FRACTION * t;
+                let mut prefix = vec![0usize; blocks.len() + 1];
+                for i in 0..blocks.len() {
+                    prefix[i + 1] = prefix[i] + words[i];
+                }
+                for &(a, b) in &plan.parts {
+                    let len = (prefix[b] - prefix[a]) as f64;
+                    // By-chapter splits are "relaxed" only if a part still
+                    // exceeds the 40-minute cap (shorter parts are the point).
+                    let relaxed = if by_chapter {
+                        len > BY_CHAPTER_SPLIT_WORDS as f64
+                    } else {
+                        !(len >= lo && len <= hi)
+                    };
+                    chosen_relaxed.push(relaxed);
+                }
+                chosen = plan.parts;
+            }
+            None => {
+                // Window admitted nothing: greedy nearest-boundary cuts, all flagged.
+                chosen = greedy_plan(blocks.len(), &words, k0);
+                chosen_relaxed = vec![true; chosen.len()];
+            }
+        }
+    }
+
+    let k = chosen.len() as u32;
+    for (idx, &(a, b)) in chosen.iter().enumerate() {
+        let part_words: usize = words[a..b].iter().sum();
+        let part_no = idx as u32 + 1;
+        let title = if k > 1 {
+            format!("{title_base} (Part {part_no} of {k})")
+        } else {
+            title_base.to_string()
+        };
+        out.push(EpisodePlanItem {
+            episode_number: 0, // renumbered by caller
+            title,
+            chapter_index: blocks[a].section_index,
+            start_block: blocks[a].block.id(),
+            end_block: blocks[b - 1].block.id(),
+            word_count: part_words,
+            part: (k > 1).then_some((part_no, k)),
+            relaxed: chosen_relaxed.get(idx).copied().unwrap_or(false),
+        });
+    }
+    let _ = groups_first_section;
+}
+
+/// Build the full episode plan for a book.
+pub fn plan_book(book: &CanonicalBook, opts: SliceOptions) -> EpisodePlan {
+    let eligible = eligible_sections(book, opts.include_front_back);
+    let groups = group_sections(&eligible, opts);
+    let by_index: std::collections::HashMap<usize, &crate::model::Section> =
+        eligible.iter().map(|s| (s.index, *s)).collect();
+    // Body ordinal (1-based) per section, for fallback chapter titles.
+    let body_ordinal: std::collections::HashMap<usize, usize> = book
+        .sections
+        .iter()
+        .filter(|s| s.kind == SectionKind::Body)
+        .enumerate()
+        .map(|(i, s)| (s.index, i + 1))
+        .collect();
+
+    let target_words = match opts.mode {
+        SliceMode::Preset { target_words } => Some(target_words),
+        SliceMode::ByChapter => None,
+    };
+    let effective_target = match opts.mode {
+        SliceMode::Preset { target_words } => target_words,
+        SliceMode::ByChapter => BY_CHAPTER_SPLIT_WORDS,
+    };
+
+    let mut episodes: Vec<EpisodePlanItem> = Vec::new();
+    for group in &groups {
+        let mut flat: Vec<FlatBlock<'_>> = Vec::new();
+        for &sec_idx in group {
+            let Some(sec) = by_index.get(&sec_idx) else {
+                continue;
+            };
+            for b in &sec.blocks {
+                flat.push(FlatBlock {
+                    section_index: sec_idx,
+                    block: b,
+                });
+            }
+        }
+        if flat.is_empty() {
+            continue;
+        }
+        // Title base from the group's first section (or its body ordinal).
+        let first_sec = by_index[&group[0]];
+        let title_base = if !first_sec.heading.trim().is_empty() {
+            first_sec.heading.trim().to_string()
+        } else {
+            let ord = body_ordinal
+                .get(&first_sec.index)
+                .copied()
+                .unwrap_or(first_sec.index + 1);
+            format!("Chapter {ord}")
+        };
+        let by_chapter = matches!(opts.mode, SliceMode::ByChapter);
+        plan_group(
+            flat,
+            effective_target,
+            &title_base,
+            group[0],
+            by_chapter,
+            &mut episodes,
+        );
+    }
+
+    let mut total_words = 0usize;
+    for (i, ep) in episodes.iter_mut().enumerate() {
+        ep.episode_number = i as u32 + 1;
+        total_words += ep.word_count;
+    }
+
+    EpisodePlan {
+        book_id: book.book_id.clone(),
+        title: book.title.clone(),
+        target_words,
+        episodes,
+        total_words,
+    }
+}
+
+/// Estimated total listening time for a word count.
+pub fn minutes_for_words(words: usize) -> f64 {
+    words as f64 / WORDS_PER_MIN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Block, CanonicalBook, Section, SectionKind, SourceFormat};
+    use std::collections::HashSet;
+
+    fn para(id: u32, words: usize) -> Block {
+        Block::Paragraph {
+            id,
+            text: "word ".repeat(words).trim().to_string(),
+        }
+    }
+
+    fn para_starting(id: u32, first: &str, words: usize) -> Block {
+        let mut text = format!("{first} ");
+        text.push_str(&"word ".repeat(words.saturating_sub(1)));
+        Block::Paragraph {
+            id,
+            text: text.trim().to_string(),
+        }
+    }
+
+    /// Build a book from chapters, each a list of paragraph word-counts.
+    fn make_book(chapters: Vec<Vec<usize>>) -> CanonicalBook {
+        let mut next_id = 0u32;
+        let sections = chapters
+            .iter()
+            .enumerate()
+            .map(|(i, paras)| {
+                let blocks: Vec<Block> = paras
+                    .iter()
+                    .map(|&w| {
+                        let b = para(next_id, w);
+                        next_id += 1;
+                        b
+                    })
+                    .collect();
+                Section {
+                    index: i,
+                    heading: format!("Chapter {}", i + 1),
+                    kind: SectionKind::Body,
+                    blocks,
+                }
+            })
+            .collect();
+        CanonicalBook {
+            book_id: "slicer-test".into(),
+            title: "Slicer Test".into(),
+            author: None,
+            source_format: SourceFormat::Epub,
+            detected_mood: "neutral_warm".into(),
+            sections,
+        }
+    }
+
+    fn preset(t: usize) -> SliceOptions {
+        SliceOptions {
+            mode: SliceMode::Preset { target_words: t },
+            include_front_back: false,
+        }
+    }
+
+    /// Every body block appears exactly once, in order, no gaps.
+    fn assert_partition(book: &CanonicalBook, plan: &EpisodePlan, include_front_back: bool) {
+        let mut covered: Vec<u32> = Vec::new();
+        for ep in &plan.episodes {
+            for id in ep.start_block..=ep.end_block {
+                covered.push(id);
+            }
+        }
+        let mut want: Vec<u32> = Vec::new();
+        for sec in &book.sections {
+            if sec.kind == SectionKind::Body || include_front_back {
+                for b in &sec.blocks {
+                    want.push(b.id());
+                }
+            }
+        }
+        // Scene-break-only gaps cannot occur (ids are contiguous); ids are sequential.
+        assert_eq!(covered, want, "partition mismatch");
+        let unique: HashSet<u32> = covered.iter().copied().collect();
+        assert_eq!(unique.len(), covered.len(), "no repeated blocks");
+    }
+
+    #[test]
+    fn partition_no_loss_no_repeat() {
+        let book = make_book(vec![vec![200; 20], vec![150; 30]]);
+        let plan = plan_book(&book, preset(1000));
+        assert_partition(&book, &plan, false);
+        assert!(
+            plan.episodes.len() >= 6,
+            "expected several episodes: {}",
+            plan.episodes.len()
+        );
+    }
+
+    #[test]
+    fn short_chapter_kept_whole() {
+        let book = make_book(vec![vec![100; 12]]); // 1200w <= 1.35*1000
+        let plan = plan_book(&book, preset(1000));
+        assert_eq!(plan.episodes.len(), 1);
+        assert_eq!(plan.episodes[0].word_count, 1200);
+        assert!(plan.episodes[0].part.is_none());
+    }
+
+    #[test]
+    fn no_tiny_tail() {
+        for total_paras in [19usize, 21, 32] {
+            let book = make_book(vec![vec![100; total_paras]]);
+            let plan = plan_book(&book, preset(1000));
+            for ep in &plan.episodes {
+                assert!(
+                    ep.word_count >= 650,
+                    "{} paras: episode {} has only {} words",
+                    total_paras,
+                    ep.episode_number,
+                    ep.word_count
+                );
+            }
+            assert_partition(&book, &plan, false);
+        }
+    }
+
+    #[test]
+    fn tiny_chapter_merges_only_with_neighbour() {
+        // ch0 2000w, ch1 200w (tiny <350), ch2 2000w, T=1000
+        let book = make_book(vec![vec![100; 20], vec![100; 2], vec![100; 20]]);
+        let plan = plan_book(&book, preset(1000));
+        assert_partition(&book, &plan, false);
+        for ep in &plan.episodes {
+            let s0 = book.section_of_block(ep.start_block).unwrap();
+            let s1 = book.section_of_block(ep.end_block).unwrap();
+            // The only allowed crossing is ch1->ch2 (tiny merged forward).
+            assert!(
+                !(s0 == 0 && s1 >= 1),
+                "episode {} crosses ch0->ch1 boundary (sections {s0}..{s1})",
+                ep.episode_number
+            );
+        }
+    }
+
+    #[test]
+    fn scene_break_is_preferred_cut() {
+        // 9x100w, scene break, 11x100w (W=2000, T=1000): ideal cut is right
+        // after the scene break (ep1 = 900w ending in the break block).
+        let mut next_id = 0u32;
+        let mut blocks: Vec<Block> = Vec::new();
+        for _ in 0..9 {
+            blocks.push(para(next_id, 100));
+            next_id += 1;
+        }
+        let break_id = next_id;
+        blocks.push(Block::SceneBreak { id: break_id });
+        next_id += 1;
+        for _ in 0..11 {
+            blocks.push(para(next_id, 100));
+            next_id += 1;
+        }
+        let book = CanonicalBook {
+            book_id: "sb".into(),
+            title: "SB".into(),
+            author: None,
+            source_format: SourceFormat::Epub,
+            detected_mood: "neutral_warm".into(),
+            sections: vec![Section {
+                index: 0,
+                heading: "Chapter 1".into(),
+                kind: SectionKind::Body,
+                blocks,
+            }],
+        };
+        let plan = plan_book(&book, preset(1000));
+        assert_eq!(plan.episodes.len(), 2);
+        assert_eq!(
+            plan.episodes[0].end_block, break_id,
+            "cut should land after the scene break"
+        );
+        assert_eq!(plan.episodes[0].word_count, 900);
+    }
+
+    #[test]
+    fn linking_word_opener_is_avoided() {
+        // 20x100w (W=2000, T=1000): perfect cut after p10, but p11 starts
+        // with "However" (penalty 0.4) -> DP should shift to 900/1100.
+        let mut blocks: Vec<Block> = Vec::new();
+        for i in 0..20u32 {
+            if i == 10 {
+                blocks.push(para_starting(i, "However", 100));
+            } else {
+                blocks.push(para(i, 100));
+            }
+        }
+        let book = CanonicalBook {
+            book_id: "lw".into(),
+            title: "LW".into(),
+            author: None,
+            source_format: SourceFormat::Epub,
+            detected_mood: "neutral_warm".into(),
+            sections: vec![Section {
+                index: 0,
+                heading: "Chapter 1".into(),
+                kind: SectionKind::Body,
+                blocks,
+            }],
+        };
+        let plan = plan_book(&book, preset(1000));
+        assert_eq!(plan.episodes.len(), 2);
+        // 900 (cut before p10) and 1100 (cut after the "However" paragraph)
+        // are equally costly; what matters is the cut is NOT at 1000 (right
+        // before the linking-word paragraph).
+        assert_ne!(
+            plan.episodes[0].word_count, 1000,
+            "cut must avoid the linking-word opener"
+        );
+        assert!(
+            matches!(plan.episodes[0].word_count, 900 | 1100),
+            "cut shifted by one paragraph: {}",
+            plan.episodes[0].word_count
+        );
+    }
+
+    #[test]
+    fn by_chapter_splits_only_over_40_minutes() {
+        let book = make_book(vec![vec![100; 50], vec![100; 70]]); // 5000w, 7000w
+        let plan = plan_book(
+            &book,
+            SliceOptions {
+                mode: SliceMode::ByChapter,
+                include_front_back: false,
+            },
+        );
+        assert_eq!(plan.target_words, None);
+        let ch1: Vec<_> = plan
+            .episodes
+            .iter()
+            .filter(|e| e.chapter_index == 0)
+            .collect();
+        let ch2: Vec<_> = plan
+            .episodes
+            .iter()
+            .filter(|e| e.chapter_index == 1)
+            .collect();
+        assert_eq!(ch1.len(), 1);
+        assert_eq!(ch2.len(), 2, "7000w chapter split in two");
+        assert_eq!(ch2[0].title, "Chapter 2 (Part 1 of 2)");
+        assert_partition(&book, &plan, false);
+    }
+
+    #[test]
+    fn front_and_back_excluded_by_default() {
+        let mut book = make_book(vec![vec![100; 12]]);
+        book.sections.insert(
+            0,
+            Section {
+                index: 0,
+                heading: "Copyright".into(),
+                kind: SectionKind::Front,
+                blocks: vec![Block::Paragraph {
+                    id: 900,
+                    text: "front words here".into(),
+                }],
+            },
+        );
+        // reindex body section to 1 for realism
+        book.sections[1].index = 1;
+        let plan = plan_book(&book, preset(1000));
+        assert!(plan.episodes.iter().all(|e| e.start_block != 900));
+        let plan_fb = plan_book(
+            &book,
+            SliceOptions {
+                mode: SliceMode::Preset { target_words: 1000 },
+                include_front_back: true,
+            },
+        );
+        assert_eq!(plan_fb.episodes[0].start_block, 900);
+    }
+
+    #[test]
+    fn oversized_paragraph_flagged_relaxed_not_lost() {
+        let mut chapters = vec![vec![3000]];
+        chapters[0].extend(vec![100; 10]);
+        let book = make_book(chapters);
+        let plan = plan_book(&book, preset(1000));
+        assert_partition(&book, &plan, false);
+        assert!(
+            plan.episodes.iter().any(|e| e.relaxed),
+            "oversized episode must be flagged: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn split_titles_carry_part_numbers() {
+        let book = make_book(vec![vec![100; 30]]); // 3000w -> 3 eps at T=1000
+        let plan = plan_book(&book, preset(1000));
+        assert_eq!(plan.episodes.len(), 3);
+        assert_eq!(plan.episodes[0].title, "Chapter 1 (Part 1 of 3)");
+        assert_eq!(plan.episodes[2].title, "Chapter 1 (Part 3 of 3)");
+        assert_eq!(plan.episodes[1].part, Some((2, 3)));
+    }
+}

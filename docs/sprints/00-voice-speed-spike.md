@@ -52,9 +52,21 @@ pick the voices. If it is too slow, stop and reconsider.
 
 ## [HUMAN] items (agent prepares, human decides)
 
-- [ ] **[HUMAN]** Listen to the voice samples; pick narrator + host voices.
-- [ ] **[HUMAN]** Listen to int8 vs fp32 (if both render); say if int8 quality loss is acceptable.
+- [x] **[HUMAN]** Listen to the voice samples; pick narrator + host voices.
+      *(2026-12-22, human listened: narrator = **sid 2 `af_bella`** — "most
+      expressive"; host = **sid 11 `am_adam`** — familiar, good narration voice.
+      Human's switchable favorites for different books: **2, 5, 6, 11, 15, 16**
+      (2 `af_bella`, 5 `af_kore`, 6 `af_nicole` read as whispering — potentially
+      good for horror/mystery; 11 `am_adam`, 15 `am_liam`, 16 `am_michael` good
+      male voices). Requirement recorded: per-book narrator/host **dropdown
+      selector over all bundled English voices** (favorites pinned at top) —
+      the §7 voice-selector pill + §6 settings dropdowns, implemented Sprint 3/5.
+      Architecture §5/§6 defaults updated `af_heart` → `af_bella` accordingly.)*
+- [x] **[HUMAN]** Listen to int8 vs fp32 (if both render); say if int8 quality loss is acceptable.
+      *(Moot: fp32 chosen on speed alone — int8 is slower than real time here
+      regardless of quality. Human accepted fp32 path by proceeding.)*
 - [ ] **[HUMAN]** Listen to the mixed MP3 on earbuds: is ambience at 12% too loud/quiet?
+      *(Still open — `out/ep_test.mp3`.)*
 
 ## Results (2026-12-22)
 

@@ -5,6 +5,90 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-22 — Sprint 1 done (pending [HUMAN] cut review): EPUB → CanonicalBook + slicer CLI
+
+**Goal:** architecture §9 Sprint 1 — EPUB → `CanonicalBook`, chapter detection,
+slicer, plan as a table. Plan/results: [`docs/sprints/01-epub-and-slicer.md`](docs/sprints/01-epub-and-slicer.md).
+
+**Decisions (with why)**
+
+- **Avoided the `epub` crate** (GPL-3.0, §2): used `zip` + `quick-xml` for
+  container/OPF/NCX and `scraper` for spine XHTML (both sanctioned in §2).
+  Added and pinned (workspace `Cargo.lock`): `serde`, `serde_json`, `sha2`,
+  `zip 9`, `quick-xml 0.43`, `scraper 0.29`, `ego-tree 0.11` (scraper's tree
+  type). All permissive; still tracked for Sprint 7 `THIRD_PARTY.md`.
+- **HTML-mode `epub:type` trap (caught by fixture test):** html5ever keeps
+  `epub:type` as a literal attribute name — footnotes/noterefs initially
+  leaked into blocks. `epub_type()` now matches literal + prefix + ns forms.
+  Footnote asides and noteref markers are dropped; tables/images skipped+counted.
+- **`kind` heuristics:** body starts at first `Chapter/Part/Book N` heading
+  (roman numerals count), else first non-front-matter heading; back matter
+  from first Index/Bibliography/References/Glossary heading. Front/back
+  excluded by default. On one local war memoir this puts 9 sections in
+  `front` (preface/intros before Chapter 1) — conservative, flagged [HUMAN].
+- **Slicer:** DP over `k−1/k/k+1` with §4.2 costs/penalties, transitions
+  windowed to [0.30T, 1.75T] (fast on big chapters); greedy fallback when the
+  window admits nothing. By-chapter mode uses the *absolute* >6200w split
+  rule (test caught the 1.35·T rule wrongly keeping a 7000w chapter whole).
+  Oversized single paragraphs → episode flagged `relaxed`, never split here
+  (Sprint 2 sanitizer owns sentence splitting, §4.2 step 5).
+- **`book_id` = content-derived** (SHA-256 uuid-shaped): same file → same id,
+  doubles as Sprint 3 `file_hash` source. No `uuid` dependency needed.
+
+**Verification:** `cargo fmt --all -- --check` ✓ · `cargo clippy --workspace
+--all-targets -- -D warnings` ✓ · `cargo test --workspace` ✓ (17 tests: parser
+fixture w/ footnotes/tables/scene-breaks/TOC anchors, 10 slicer invariants —
+partition, tiny-merge-only crossing, no tiny tail, scene-break/linking-word
+cuts, by-chapter, front/back exclusion, oversized flag — CLI parse→plan smoke).
+Real local EPUBs (aggregate stats in sprint doc): 4 books parse cleanly;
+partition check on one novel: 1,361 body blocks covered exactly once,
+69 episodes, 970–1869 words each, 0 relaxed. No book text committed (fixtures
+are generated in-code; real books stay gitignored).
+
+**[HUMAN] open:**
+- Eyeball the plan table for 2 real books (`cargo run --release -p bookcast-core -- plan <file.epub>`):
+  titles, cuts, lengths sane? Front/back exclusion right (incl. the 9-front memoir)?
+- Sprint 0 earbuds check on `ep_test.mp3` still open.
+
+**Next:** Sprint 2 — sanitizer (incl. the OOV fallback problem from Sprint 0),
+chunker, Kokoro synthesis in a production crate (fp32 v1_0, `af_bella`/`am_adam`
+defaults), mixer → tagged MP3, one-command CLI. PDF note: human's library is
+mostly PDF; Sprint 4 remains the PDF sprint by design — EPUB path proves the
+whole pipeline first.
+
+---
+
+## 2026-12-22 — Sprint 0 [HUMAN] voice picks + Sprint 1 started
+
+**Human listened to all 28 sample voices.** Picks:
+
+- **Narrator (default): sid 2 `af_bella`** — "most expressive".
+- **Host (default): sid 11 `am_adam`** — familiar, good narration voice.
+- **Favorites for per-book switching: sids 2, 5, 6, 11, 15, 16.** Notes from
+  listening: 2/5/6 (`af_bella`/`af_kore`/`af_nicole`) read as *whispering* —
+  flagged as potentially a feature for horror/mystery books (mood→voice
+  suggestion is a possible Sprint 5/6 idea, not committed scope); 15
+  (`am_liam`) and 16 (`am_michael`) are good male voices. Overall verdict:
+  "all the voices were good".
+
+**Decisions**
+
+- Architecture §5/§6 defaults updated: narrator `af_heart` → `af_bella`.
+  (Schema default change lands for real in the Sprint 3 DB task; the doc
+  change is the record.) Human's earlier `[HUMAN]` earbuds check on
+  `ep_test.mp3` still open — not ticked.
+- **Dropdown selector is a hard requirement**, not a nicety: per-book
+  narrator *and* host dropdowns over all bundled English voices, favorites
+  pinned first. §6/§7 already sketch this; Sprint 3 (player/bookshelf) and
+  Sprint 5 (settings page) must implement it. Voices are data (sid+name),
+  never hard-coded single choice.
+- **Sprint 1 (EPUB + slicer) proceeds now**, in parallel with the still-open
+  earbuds check. Human noted most of their library is PDF — acknowledged:
+  PDF is Sprint 4 by design (hardest parser); EPUB/Sprint 3 gives a usable
+  app first, and the `CanonicalBook`/block model transfers directly.
+
+---
+
 ## 2026-12-22 — Sprint 0 done (pending [HUMAN] listens): fp32 yes, int8 no
 
 **Goal:** Kokoro via `sherpa-onnx` on Windows; time int8 vs fp32; render voice

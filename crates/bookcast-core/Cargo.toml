@@ -3,9 +3,24 @@ name = "bookcast-core"
 version = { workspace = true }
 edition = { workspace = true }
 license = { workspace = true }
-description = "Shared types and pure parsing/slicing logic for BookCast (LoreCast). Skeleton — grows in Sprint 1."
+description = "Shared types and pure parsing/slicing logic for BookCast (LoreCast)."
 
 [lints]
 workspace = true
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+zip = "9"
+quick-xml = "0.43"
+scraper = "0.29"
+ego-tree = "0.11"
+
+[dev-dependencies]
+zip = "9"
+serde_json = "1"
+
+[[bin]]
+name = "bookcast"
+path = "src/main.rs"

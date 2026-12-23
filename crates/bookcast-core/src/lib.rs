@@ -1,9 +1,13 @@
 //! BookCast core: shared types (`CanonicalBook`, episode plans) and the pure
 //! Rust parsing / sanitizing / slicing logic (see `docs/architecture.md`).
 //!
-//! Sprint 0 skeleton: the workspace exists so CI and the verification gates
-//! (`cargo fmt` / `clippy -D warnings` / `test`) are green from the first
-//! commit. Real types land in Sprint 1 in a dedicated task (AGENTS.md rule 1).
+//! Sprint 1: `model` (shared types), `epub` (EPUB → CanonicalBook parser),
+//! `slicer` (episode planning, §4.2). The `bookcast` binary in `main.rs` is
+//! the CLI entry point promised by AGENTS.md rule 2.
+
+pub mod epub;
+pub mod model;
+pub mod slicer;
 
 /// Crate name as reported to the CLI / app `--version`.
 pub const NAME: &str = "bookcast-core";

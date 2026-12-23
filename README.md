@@ -9,8 +9,9 @@
 
 ## Status
 
-🚧 **Sprint 0 — voice & speed spike, in progress.** No usable app yet.
-Usable for EPUB books after Sprint 3 (see roadmap).
+🚧 **Sprint 1 done** (EPUB parser + episode slicer CLI, pending human cut
+review). Sprint 0: Kokoro voice pick done (`af_bella` narrator / `am_adam`
+host). No usable app yet — usable for EPUB books after Sprint 3 (see roadmap).
 
 ## How it works (planned)
 

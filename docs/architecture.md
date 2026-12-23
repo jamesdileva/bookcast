@@ -182,7 +182,7 @@ CREATE TABLE books (
     source_path TEXT NOT NULL,
     cover_path TEXT,
     mood_preset TEXT DEFAULT 'neutral_warm',
-    narrator_voice TEXT DEFAULT 'af_heart',
+    narrator_voice TEXT DEFAULT 'af_bella',  -- Sprint 0 human pick (sid 2, most expressive); per-book dropdown in UI
     host_voice TEXT DEFAULT 'am_adam',
     ambience_volume REAL DEFAULT 0.12,
     file_hash TEXT UNIQUE,            -- detect re-imports
@@ -229,7 +229,7 @@ Since you wanted sensible out-of-the-box defaults with a **Settings Page** to fi
 * **Skip Academic Citations & Footnotes:** `ON`
 
 ### Voice & Audio Defaults
-* **Default Narrator Voice:** `af_heart` (Warm American Female) — *Dropdown preview of all bundled Kokoro voices*
+* **Default Narrator Voice:** `af_bella` (sid 2, Sprint 0 human pick: most expressive) — *Dropdown preview of all bundled Kokoro voices; per-book selector, favorites first (human favorites: `af_bella`, `af_kore`, `af_nicole`, `am_adam`, `am_liam`, `am_michael`)*
 * **Host Intro & Recap Voice:** `am_adam` (Clear American Male) — *Toggleable ON/OFF*
 * **Playback Speed:** audio is rendered at `1.0x`; the player offers `0.75x–2.5x`.
 * **Background Ambience Volume:** `12%` (`-18 dB`) — *Tunable `0%` (Voice Only) to `30%`*
