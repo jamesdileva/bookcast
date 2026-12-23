@@ -25,6 +25,8 @@ resources/models/
 resources/bin/
 spikes/**/kokoro*/
 spikes/**/*.tar.bz2
+spikes/sprint0-tts/models/
+spikes/sprint0-tts/out/
 
 # === Rust ======================================================================
 target/

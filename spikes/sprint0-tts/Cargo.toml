@@ -1,0 +1,18 @@
+# Sprint 0 throwaway spike — intentionally NOT a member of the root workspace.
+# Its job is to answer "does Kokoro via sherpa-onnx run fast enough on Windows?"
+# (docs/sprints/00-voice-speed-spike.md). Sprint 2 builds the real TTS crate.
+[workspace]
+
+[package]
+name = "sprint0-tts"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Sprint 0 spike: benchmark Kokoro int8 vs fp32 via sherpa-onnx; render voice samples."
+
+[dependencies]
+sherpa-onnx = "=2.0.4"
+hound = "3.5"
+
+[profile.release]
+lto = true
