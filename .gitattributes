@@ -1,0 +1,13 @@
+# Normalise line endings on commit; checked out as CRLF on Windows.
+* text=auto eol=lf
+
+# Fixtures & generated binaries are never text-normalised.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.bin binary
+*.onnx binary

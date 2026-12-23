@@ -1,0 +1,11 @@
+[package]
+name = "bookcast-core"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "Shared types and pure parsing/slicing logic for BookCast (LoreCast). Skeleton — grows in Sprint 1."
+
+[lints]
+workspace = true
+
+[dependencies]

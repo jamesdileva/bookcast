@@ -1,0 +1,68 @@
+# === Books — NEVER commit copyrighted material =================================
+# Local-only test books live in the repo root / a local books/ folder. They are
+# gitignored on purpose (see AGENTS.md rule 3). Test fixtures in the repo must be
+# public-domain or self-made and are added by explicit exception, one file at a
+# time — never blanket-ignore-off a whole directory.
+*.pdf
+*.epub
+*.mobi
+*.azw3
+*.djvu
+
+# === Audio / generated media ===================================================
+*.mp3
+*.wav
+*.ogg
+*.flac
+*.m4a
+!crates/**/tests/fixtures/*.ogg
+
+# === TTS models & bundled native binaries (downloaded, never committed) ========
+*.onnx
+*.bin
+models/
+resources/models/
+resources/bin/
+spikes/**/kokoro*/
+spikes/**/*.tar.bz2
+
+# === Rust ======================================================================
+target/
+**/*.rs.bk
+Cargo.lock.tmp
+
+# === Frontend ==================================================================
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+
+# === App data / databases ======================================================
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+library/
+
+# === Env / secrets =============================================================
+.env
+.env.*
+!.env.example
+
+# === OS / editors ==============================================================
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*~
+
+# === Logs / temp ===============================================================
+*.log
+*.part.mp3
+tmp/
+temp/
