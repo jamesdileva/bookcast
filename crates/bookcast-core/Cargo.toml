@@ -17,10 +17,5 @@ quick-xml = "0.43"
 scraper = "0.29"
 ego-tree = "0.11"
 
-[dev-dependencies]
-zip = "9"
-serde_json = "1"
-
-[[bin]]
-name = "bookcast"
-path = "src/main.rs"
+# Binary moved to crates/bookcast-cli (Sprint 2) so bookcast-core stays a
+# pure library with no native/TTS dependencies.

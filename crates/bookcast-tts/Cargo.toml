@@ -1,0 +1,17 @@
+[package]
+name = "bookcast-tts"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "Kokoro TTS engine wrapper + FFmpeg mixing for BookCast (native deps isolated here)."
+
+[lints]
+workspace = true
+
+[dependencies]
+bookcast-core = { path = "../bookcast-core" }
+hound = "3.5"
+# Sprint 2 OOV experiment (docs/sprints/02-narration-and-mixing.md):
+# 2.0.4 + lexicon-only deletes out-of-vocabulary words (Sprint 0 finding).
+# 1.13.8 still honours data_dir (bundled espeak-ng phonemizer) for OOV words.
+sherpa-onnx = "=1.13.8"

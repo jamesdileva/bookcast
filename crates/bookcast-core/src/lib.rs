@@ -7,6 +7,7 @@
 
 pub mod epub;
 pub mod model;
+pub mod sanitize;
 pub mod slicer;
 
 /// Crate name as reported to the CLI / app `--version`.

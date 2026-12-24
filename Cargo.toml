@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bookcast-core"]
+members = ["crates/bookcast-core", "crates/bookcast-tts", "crates/bookcast-cli"]
 
 [workspace.package]
 edition = "2021"

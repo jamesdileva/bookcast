@@ -5,6 +5,54 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-22 — Sprint 2 done (pending [HUMAN] earbuds listen): one command → tagged MP3
+
+**Goal:** architecture §9 Sprint 2 — sanitizer, chunker, synthesis, mixer,
+tags, cover. Plan/results: [`docs/sprints/02-narration-and-mixing.md`](docs/sprints/02-narration-and-mixing.md).
+
+**Decisions (with why)**
+
+- **OOV/phonemizer = path B: `sherpa-onnx =1.13.8` + `data_dir`.** Sprint 0
+  showed 2.x lexicon-only mode *deletes* unknown words. Probe evidence:
+  1.13.8 + shipped `espeak-ng-data` speaks them ("Marta" 0.64 s; "Zebulon"
+  0.79 s) and actually *requires* `data_dir` to load. `piper-phonemize` path
+  not needed. **Licence flag raised now, reviewed Sprint 7:** espeak-ng is
+  GPL-3.0 and is now inside the sherpa prebuilt lib + data files we ship.
+  Sprint 0's RTF numbers were on 2.0.4; 1.13.8 render measured RTF 0.30 —
+  same ballpark, no speed regression from the pin.
+- **Single English lexicon by voice locale** (gb voices → gb lexicon, else
+  us; + zh). Passing us+gb makes sherpa log thousands of duplicate-word
+  warnings for zero benefit (espeak covers OOV anyway).
+- **Crate layout:** sanitizer/chunker are pure code in `bookcast-core`
+  (AGENTS rule 2 names the sanitizer a pure library); native engine + FFmpeg
+  execution isolated in new `crates/bookcast-tts`; binary moved to new
+  `crates/bookcast-cli` (`bookcast parse|plan|render|voices`). Core gained
+  `sanitize` module; its `[[bin]]` and dev-deps removed.
+- **Dual voice in Sprint 2 = host title header only** (`am_adam` speaks
+  "Episode title.", then `af_bella` narrates; `--host`/`--no-host`/
+  `--narrator` flags, `bookcast voices` lists all 28). Recaps stay Sprint 6.
+- **Cover:** `--cover <img>` passthrough to attached_pic now; generated
+  covers/naming polish remain Sprint 5. Ambience files are user-supplied
+  paths (bundling + licences Sprint 5/7).
+
+**Verification:** `cargo fmt --check` ✓ · `clippy --workspace --all-targets
+-- -D warnings` ✓ · `cargo test --workspace` ✓ (30 tests). **Evidence render:**
+episode 1 of a local novel (872 words, short preset) → 288.6 s MP3, synth
+87.8 s (RTF 0.30), 31 chunks; `ffprobe` verified tags/track/cover/bitrate.
+MP3 copied to `out/sprint2-evidence-ep01.mp3` (gitignored, local only).
+
+**[HUMAN] open:**
+- Listen to `out/sprint2-evidence-ep01.mp3` on earbuds: pleasant? Ambience
+  12% right? Host header wanted? Names intelligible?
+- Sprint 1 cut review remains deferred to the Sprint 3 preview UI (human
+  decision, recorded in the Sprint 1 doc).
+
+**Next:** Sprint 3 — the app: Tauri shell + SQLite + bookshelf + episode
+preview/editing (where the deferred cut review happens) + queue + player.
+Big sprint; will be scoped in parts (DB/schema task first, per AGENTS rule 1).
+
+---
+
 ## 2026-12-22 — Sprint 1 done (pending [HUMAN] cut review): EPUB → CanonicalBook + slicer CLI
 
 **Goal:** architecture §9 Sprint 1 — EPUB → `CanonicalBook`, chapter detection,

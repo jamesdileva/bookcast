@@ -9,9 +9,9 @@
 
 ## Status
 
-🚧 **Sprint 1 done** (EPUB parser + episode slicer CLI, pending human cut
-review). Sprint 0: Kokoro voice pick done (`af_bella` narrator / `am_adam`
-host). No usable app yet — usable for EPUB books after Sprint 3 (see roadmap).
+🚧 **Sprint 2 done** (sanitizer → Kokoro TTS → FFmpeg mix → tagged MP3 via one
+CLI command; pending human earbuds listen). Sprint 1: EPUB parser + slicer.
+No GUI yet — usable app after Sprint 3 (see roadmap).
 
 ## How it works (planned)
 

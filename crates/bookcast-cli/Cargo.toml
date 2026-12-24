@@ -1,0 +1,22 @@
+[package]
+name = "bookcast-cli"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+description = "BookCast CLI: parse, plan, render (EPUB → tagged MP3 episode)."
+
+[lints]
+workspace = true
+
+[dependencies]
+bookcast-core = { path = "../bookcast-core" }
+bookcast-tts = { path = "../bookcast-tts" }
+serde_json = "1"
+
+[dev-dependencies]
+zip = "9"
+serde_json = "1"
+
+[[bin]]
+name = "bookcast"
+path = "src/main.rs"

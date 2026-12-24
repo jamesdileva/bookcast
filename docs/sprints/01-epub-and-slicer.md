@@ -52,8 +52,11 @@ All permissive licences; tracked for `THIRD_PARTY.md` (Sprint 7).
 
 - [ ] **[HUMAN]** Read the plan table for 2 real books (local EPUBs): do the
       cuts land at sensible places? Is the front/back exclusion right?
-      *(CLI output on the human's local EPUBs will be left in the terminal
-      transcript + summarized stats in the worklog; no book text in the repo.)*
+      *(2026-12-22 DEFERRED by human decision to the Sprint 3 episode-preview
+      UI — CLI table eyeballing is poor UX; the preview (architecture §4.2.1)
+      is exactly the designed safety net (Trap 12). Do not tick until the
+      human reviews cuts in-app. The 9-`front`-section memoir classification
+      is first on that review list.)*
 
 ## Notes / risks
 
