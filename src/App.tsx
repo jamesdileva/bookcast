@@ -904,6 +904,25 @@ function SettingsPanel({
   onError: (e: unknown) => void;
 }) {
   const [draft, setDraft] = useState(settings);
+  const browseModelDir = async () => {
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked === "string") setDraft({ ...draft, modelDir: picked });
+    } catch (e) {
+      onError(e);
+    }
+  };
+  const browseAmbience = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "Ambience audio", extensions: ["ogg", "wav", "mp3"] }],
+      });
+      if (typeof picked === "string") setDraft({ ...draft, ambiencePath: picked });
+    } catch (e) {
+      onError(e);
+    }
+  };
   const save = async () => {
     try {
       await api.setSetting("model_dir", draft.modelDir ?? "");
@@ -940,10 +959,46 @@ function SettingsPanel({
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="text-lg font-semibold">Settings</h2>
-        {field("Kokoro model directory", draft.modelDir ?? "", (v) =>
-          setDraft({ ...draft, modelDir: v || null }),
-          "Folder containing model.onnx, voices.bin, tokens.txt, espeak-ng-data/ (also BOOKCAST_MODEL_DIR env).",
-        )}
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-300">
+            Kokoro model directory{" "}
+            {settings.modelDirSource === "auto" && (
+              <span className="rounded bg-emerald-900 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                auto-detected
+              </span>
+            )}
+            {settings.modelDirSource === "env" && (
+              <span className="rounded bg-sky-900 px-1.5 py-0.5 text-[10px] text-sky-200">
+                from BOOKCAST_MODEL_DIR
+              </span>
+            )}
+            {settings.modelDirSource === null && (
+              <span className="rounded bg-red-900 px-1.5 py-0.5 text-[10px] text-red-200">
+                not found
+              </span>
+            )}
+          </span>
+          <span className="flex gap-2">
+            <input
+              className="min-w-0 flex-1 rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+              value={draft.modelDir ?? ""}
+              onChange={(e) => setDraft({ ...draft, modelDir: e.target.value || null })}
+              placeholder="C:\path\to\kokoro-multi-lang-v1_0"
+            />
+            <button
+              type="button"
+              className="shrink-0 rounded-md bg-slate-800 px-3 py-1.5 text-sm hover:bg-slate-700"
+              onClick={() => void browseModelDir()}
+            >
+              Browse…
+            </button>
+          </span>
+          <span className="mt-0.5 block text-[11px] text-slate-500">
+            {settings.modelDirSource === null
+              ? "Download kokoro-multi-lang-v1_0 (fp32) from the sherpa-onnx tts-models release, extract it, then Browse to the folder. Folder must contain model.onnx, voices.bin, tokens.txt, lexicon-us-en.txt, espeak-ng-data/."
+              : "Auto-detected from the repo/bundle layout — leave as-is, or Browse to pin a different copy."}
+          </span>
+        </label>
         {field("FFmpeg binary", draft.ffmpegPath, (v) => setDraft({ ...draft, ffmpegPath: v }))}
         {field("ONNX threads", String(draft.threads), (v) =>
           setDraft({ ...draft, threads: Number(v) || 6 }),
@@ -953,10 +1008,29 @@ function SettingsPanel({
           setDraft({ ...draft, targetMinutes: Number(v) || 9 }),
           "Applies to newly imported books.",
         )}
-        {field("Ambience loop file (.ogg/.wav)", draft.ambiencePath ?? "", (v) =>
-          setDraft({ ...draft, ambiencePath: v || null }),
-          "Optional bed mixed at each book's volume. Empty = voice only.",
-        )}
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-300">
+            Ambience loop file (.ogg/.wav)
+          </span>
+          <span className="flex gap-2">
+            <input
+              className="min-w-0 flex-1 rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+              value={draft.ambiencePath ?? ""}
+              onChange={(e) => setDraft({ ...draft, ambiencePath: e.target.value || null })}
+              placeholder="Optional — empty = voice only"
+            />
+            <button
+              type="button"
+              className="shrink-0 rounded-md bg-slate-800 px-3 py-1.5 text-sm hover:bg-slate-700"
+              onClick={() => void browseAmbience()}
+            >
+              Browse…
+            </button>
+          </span>
+          <span className="mt-0.5 block text-[11px] text-slate-500">
+            Optional bed mixed at each book's volume. Empty = voice only.
+          </span>
+        </label>
         <div className="flex justify-end gap-2 pt-2">
           <button className="rounded-md bg-slate-800 px-3 py-1.5 text-sm" onClick={onClose}>
             Cancel

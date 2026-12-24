@@ -91,7 +91,10 @@ pub enum ImportResult {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDto {
+    /// Effective (resolved) model dir: setting, env, or auto-detected.
     pub model_dir: Option<String>,
+    /// "setting" | "env" | "auto" | null when model_dir is null.
+    pub model_dir_source: Option<String>,
     pub ffmpeg_path: String,
     pub threads: i32,
     pub target_minutes: f64,
@@ -645,8 +648,10 @@ async fn enqueue_book(state: State<'_, AppState>, book_id: String) -> CmdResult<
 async fn get_settings(state: State<'_, AppState>) -> CmdResult<SettingsDto> {
     let db = db_lock(&state);
     let get = |k: &str| db.get_setting(k).ok().flatten();
+    let resolution = queue::resolve_model_dir(&db);
     Ok(SettingsDto {
-        model_dir: queue::effective_model_dir(&db).map(|p| p.to_string_lossy().into_owned()),
+        model_dir: resolution.path.map(|p| p.to_string_lossy().into_owned()),
+        model_dir_source: resolution.source.map(|s| s.as_str().to_string()),
         ffmpeg_path: get("ffmpeg_path").unwrap_or_else(|| "ffmpeg".into()),
         threads: queue::effective_threads(&db),
         target_minutes: get("target_minutes")

@@ -84,6 +84,7 @@ export type ImportResult =
 
 export interface SettingsDto {
   modelDir: string | null;
+  modelDirSource: "setting" | "env" | "auto" | null;
   ffmpegPath: string;
   threads: number;
   targetMinutes: number;

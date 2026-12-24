@@ -5,6 +5,26 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-23 — Fix: Kokoro model dir auto-detection (user report)
+
+**Report:** Generate Whole Book failed with "No Kokoro model configured" and
+Settings showed the field empty — human expected it built-in/auto-filled.
+
+**Fix:** `resolve_model_dir` in the queue: DB setting (if it actually looks
+like a model dir) → `BOOKCAST_MODEL_DIR` → auto-detection (bundled
+`resources/models/…` next to the exe, then `<cwd>` + ancestors ×
+`models/kokoro-multi-lang-v1_0` and `spikes/sprint0-tts/models/…` — covers
+`tauri dev` from repo root or `src-tauri/`). Settings now displays the
+resolved path with a source badge (auto-detected / env / not found) and
+Browse… pickers for model dir and ambience; the render error lists every
+searched path. Bundling the model into the installer remains Sprint 7.
+
+**Verification:** src-tauri fmt/clippy `-D warnings` ✓, tests ✓ (4 new:
+is_model_dir, setting precedence, spikes-layout ancestor detection,
+error-message contents), `pnpm typecheck` ✓, `pnpm build` ✓.
+
+---
+
 ## 2026-12-23 — Sprint 3 done (pending [HUMAN] in-app review): the LoreCast app
 
 **Goal:** architecture §9 Sprint 3 — DB, bookshelf, import+preview editing,

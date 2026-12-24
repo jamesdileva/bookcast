@@ -37,14 +37,138 @@ fn emit_status(app: &AppHandle, episode_id: &str, status: &str) {
     );
 }
 
-/// Effective model dir: DB setting wins, then BOOKCAST_MODEL_DIR env.
-pub fn effective_model_dir(db: &Db) -> Option<PathBuf> {
-    if let Ok(Some(s)) = db.get_setting("model_dir") {
-        if !s.trim().is_empty() {
-            return Some(PathBuf::from(s));
+/// Where the effective model dir came from (shown in Settings).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ModelDirSource {
+    Setting,
+    Env,
+    /// Found by auto-detection (bundled resources or repo-relative layout).
+    Auto,
+}
+
+impl ModelDirSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelDirSource::Setting => "setting",
+            ModelDirSource::Env => "env",
+            ModelDirSource::Auto => "auto",
         }
     }
-    std::env::var_os("BOOKCAST_MODEL_DIR").map(PathBuf::from)
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelDirResolution {
+    pub path: Option<PathBuf>,
+    pub source: Option<ModelDirSource>,
+    /// Candidate paths that were checked (for error messages).
+    pub searched: Vec<PathBuf>,
+}
+
+/// A directory counts as a Kokoro model dir if it has the files the engine loads.
+pub fn is_model_dir(p: &std::path::Path) -> bool {
+    [
+        "model.onnx",
+        "voices.bin",
+        "tokens.txt",
+        "lexicon-us-en.txt",
+    ]
+    .iter()
+    .all(|f| p.join(f).is_file())
+        && p.join("espeak-ng-data").is_dir()
+}
+
+const MODEL_SUBDIRS: &[&str] = &[
+    "models/kokoro-multi-lang-v1_0",
+    "spikes/sprint0-tts/models/kokoro-multi-lang-v1_0",
+];
+
+/// Auto-detection candidates, most-specific first: bundled resources next to
+/// the exe (Sprint 7 layout), then `<cwd>` and each ancestor × MODEL_SUBDIRS
+/// (covers `tauri dev` from repo root or from `src-tauri/`).
+pub fn auto_candidates(cwd: &std::path::Path, exe_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = vec![exe_dir.join("resources/models/kokoro-multi-lang-v1_0")];
+    for anc in cwd.ancestors() {
+        for sub in MODEL_SUBDIRS {
+            out.push(anc.join(sub));
+        }
+    }
+    out
+}
+
+fn auto_detect(
+    cwd: &std::path::Path,
+    exe_dir: &std::path::Path,
+) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let candidates = auto_candidates(cwd, exe_dir);
+    for c in &candidates {
+        if is_model_dir(c) {
+            return (Some(c.clone()), candidates);
+        }
+    }
+    (None, candidates)
+}
+
+/// Resolve the effective model dir: DB setting → BOOKCAST_MODEL_DIR env →
+/// auto-detection. A configured-but-invalid setting/env still wins as a
+/// *value* (Settings shows it, renders fail with that path in the error) —
+/// except we fall through to auto-detection when the configured path does
+/// not look like a model dir, so a stale setting can't block a good
+/// auto-detected one. (User report, 2026-12-23: Settings empty + render
+/// error expected auto-fill.)
+pub fn resolve_model_dir(db: &Db) -> ModelDirResolution {
+    let mut searched: Vec<PathBuf> = Vec::new();
+    if let Ok(Some(s)) = db.get_setting("model_dir") {
+        if !s.trim().is_empty() {
+            let p = PathBuf::from(&s);
+            searched.push(p.clone());
+            if is_model_dir(&p) {
+                return ModelDirResolution {
+                    path: Some(p),
+                    source: Some(ModelDirSource::Setting),
+                    searched,
+                };
+            }
+            // fall through to auto-detection below, keeping the bad path recorded
+        }
+    }
+    if let Some(env) = std::env::var_os("BOOKCAST_MODEL_DIR") {
+        let p = PathBuf::from(&env);
+        searched.push(p.clone());
+        if is_model_dir(&p) {
+            return ModelDirResolution {
+                path: Some(p),
+                source: Some(ModelDirSource::Env),
+                searched,
+            };
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| cwd.clone());
+    let (found, mut auto_searched) = auto_detect(&cwd, &exe_dir);
+    searched.append(&mut auto_searched);
+    ModelDirResolution {
+        source: found.as_ref().map(|_| ModelDirSource::Auto),
+        path: found,
+        searched,
+    }
+}
+
+/// Human-readable "no model" error listing what was searched.
+pub fn no_model_message(searched: &[PathBuf]) -> String {
+    let shown: Vec<String> = searched
+        .iter()
+        .take(8)
+        .map(|p| p.display().to_string())
+        .collect();
+    format!(
+        "No Kokoro model found. Set the model directory in Settings (Browse…), set \
+         BOOKCAST_MODEL_DIR, or place kokoro-multi-lang-v1_0 under ./models. \
+         Searched: {}",
+        shown.join("; ")
+    )
 }
 
 pub fn effective_threads(db: &Db) -> i32 {
@@ -204,12 +328,17 @@ async fn process_one(
         return;
     }
 
-    let model_dir = {
+    let resolution = {
         let db = shared.db.lock().unwrap();
-        effective_model_dir(&db)
+        resolve_model_dir(&db)
     };
-    let Some(model_dir) = model_dir else {
-        mark_error(shared, app, episode_id, "No Kokoro model configured. Set model_dir in Settings or BOOKCAST_MODEL_DIR (see README).");
+    let Some(model_dir) = resolution.path.clone() else {
+        mark_error(
+            shared,
+            app,
+            episode_id,
+            &no_model_message(&resolution.searched),
+        );
         return;
     };
     let threads = {
@@ -340,4 +469,78 @@ fn mark_error(shared: &Shared, app: &AppHandle, episode_id: &str, msg: &str) {
         let _ = db.set_episode_status(episode_id, "error", Some(&truncated));
     }
     emit_status(app, episode_id, "error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn make_fake_model(dir: &Path) {
+        std::fs::create_dir_all(dir.join("espeak-ng-data")).unwrap();
+        for f in [
+            "model.onnx",
+            "voices.bin",
+            "tokens.txt",
+            "lexicon-us-en.txt",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("bookcast-model-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn is_model_dir_checks_required_files() {
+        let root = temp_root("isdir");
+        let dir = root.join("m");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!is_model_dir(&dir), "empty dir is not a model dir");
+        make_fake_model(&dir);
+        assert!(is_model_dir(&dir));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setting_wins_when_valid() {
+        let root = temp_root("setting");
+        let dir = root.join("custom-model");
+        make_fake_model(&dir);
+        let db = Db::open_in_memory().unwrap();
+        db.set_setting("model_dir", &dir.to_string_lossy()).unwrap();
+        let res = resolve_model_dir(&db);
+        assert_eq!(res.path.as_deref(), Some(dir.as_path()));
+        assert_eq!(res.source, Some(ModelDirSource::Setting));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_detect_finds_spikes_layout_from_ancestors() {
+        let root = temp_root("auto");
+        // simulate repo layout: root/spikes/sprint0-tts/models/kokoro-multi-lang-v1_0
+        let model = root.join("spikes/sprint0-tts/models/kokoro-multi-lang-v1_0");
+        make_fake_model(&model);
+        // cwd is a nested dir (like src-tauri/): ancestors must find it
+        let cwd = root.join("src-tauri");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let (found, _searched) = auto_detect(&cwd, &root.join("bin"));
+        assert_eq!(found.as_deref(), Some(model.as_path()));
+        // also from repo root itself
+        let (found2, _) = auto_detect(&root, &root.join("bin"));
+        assert_eq!(found2.as_deref(), Some(model.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_model_message_lists_searched_paths() {
+        let msg = no_model_message(&[PathBuf::from("/a/b"), PathBuf::from("/c/d")]);
+        assert!(msg.contains("/a/b"), "{msg}");
+        assert!(msg.contains("Settings"), "{msg}");
+    }
 }
