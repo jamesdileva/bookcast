@@ -15,8 +15,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+      # NOTE: no Swatinem/rust-cache here on purpose — sherpa-onnx-sys
+      # downloads native libs into its OUT_DIR during build; restoring a
+      # cached target dir poisons that state and linking fails with
+      # "could not find native static library `sherpa-onnx-c-api`"
+      # (observed twice after the Sprint 2 cold-build success). Cold
+      # builds are ~2 min longer and deterministic.
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy (warnings = errors)
