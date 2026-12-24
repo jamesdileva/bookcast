@@ -65,5 +65,10 @@ local Kokoro TTS, subtle ambience, and one-click MP3 export. Zero cloud, zero AP
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# frontend (once it exists): pnpm typecheck && pnpm test
+# Tauri shell (excluded from root workspace, checked separately):
+cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
+# Frontend:
+corepack pnpm typecheck && corepack pnpm build
 ```

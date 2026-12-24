@@ -5,6 +5,60 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-23 — Sprint 3 done (pending [HUMAN] in-app review): the LoreCast app
+
+**Goal:** architecture §9 Sprint 3 — DB, bookshelf, import+preview editing,
+queue, player/resume/speed/sleep. Plan/results: [`docs/sprints/03-app.md`](docs/sprints/03-app.md).
+Shipped as 3a (`594aefa`, core DB + edit ops) + 3b/3c (this commit).
+
+**Decisions (with why)**
+
+- **DB in `bookcast-core`** (`rusqlite` bundled) per AGENTS rule 1's dedicated
+  schema task: §5 schema v1 verbatim, defaults updated to human voice picks.
+  `confirm_plan` preserves unchanged episodes' audio/status/position and
+  reports replaced audio for unlinking — re-planning can't silently orphan
+  files or lose listening position.
+- **Queue = single FIFO worker** (`spawn_blocking`, one render at a time):
+  JIT order is just enqueue order (playing ep, +1, +2, then whole-book).
+  Engine loads once and is threaded through jobs (new
+  `render_episode_with_engine`); `render_hash` makes re-plays skip
+  up-to-date audio. Startup resets `generating → pending` (unit-tested +
+  wired in `setup`).
+- **Tauri layout is the standard one** (`src-tauri/` excluded from root
+  workspace, checked via `--manifest-path` in AGENTS/CI). Asset protocol
+  (feature on) scoped to the app-data dir serves episode MP3s to the
+  `<audio>` element; no custom streaming protocol needed.
+- **Preview drafts persist** (`plan_draft.json` in the book's library dir),
+  so the deferred Sprint 1 cut review survives restarts; editing after
+  confirm re-runs the confirm diff (changed ranges lose audio by design).
+- **Frontend**: React 19 + TS strict + Tailwind v4 + Vite 6, pnpm via
+  corepack (`packageManager` pinned). `beforeDev/BuildCommand` use
+  `corepack pnpm …` so a fresh clone with only Node works (bare `pnpm`
+  isn't on PATH until enabled). pnpm 12 needs build-script approval:
+  `allowBuilds: esbuild` in `pnpm-workspace.yaml`.
+- **v1 simplifications, recorded honestly**: move-cut = ±1/±10 block
+  steppers (no drag yet); covers are CSS gradients (Sprint 5); ambience is
+  one user-supplied loop from Settings; playback-block-from-seconds is a
+  word-proportional approximation (position-seconds are authoritative).
+
+**Verification:** root fmt/clippy/test ✓ (38 tests) · src-tauri
+fmt/clippy/test ✓ · `pnpm typecheck` ✓ · `pnpm build` ✓ ·
+`pnpm tauri build --debug --no-bundle` ✓ (`bookcast-app.exe` produced).
+CI: rust job gained src-tauri gate steps; new frontend job
+(pnpm frozen install → typecheck → build).
+
+**[HUMAN] open (in-app, via `corepack pnpm tauri dev`):**
+- Sprint 1's deferred cut review: import 2 books, check preview (incl. the
+  9-front-section memoir), try move-cut/merge/split/rename/exclude.
+- Play a rendered episode end-to-end: JIT keeps ahead? resume after quit?
+  speed/sleep feel right? Ambience/earbuds verdict from Sprint 2 still open.
+- Mid-render quit → reopen: episode back to pending/queued (done-when).
+
+**Next:** Sprint 4 — PDF (`pdfium-render`): columns, headers/footers,
+hyphenation, bookmarks. Then Sprint 5 (export/covers/settings/pronunciation).
+
+---
+
 ## 2026-12-22 — Sprint 2 done (pending [HUMAN] earbuds listen): one command → tagged MP3
 
 **Goal:** architecture §9 Sprint 2 — sanitizer, chunker, synthesis, mixer,

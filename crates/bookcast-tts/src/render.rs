@@ -118,8 +118,23 @@ fn word_key(w: &str) -> String {
         .to_lowercase()
 }
 
-/// Render one planned episode to a tagged MP3 at `out_mp3`.
+/// Render one planned episode to a tagged MP3 at `out_mp3` (loads engine).
 pub fn render_episode(
+    book: &CanonicalBook,
+    ep: &EpisodePlanItem,
+    total_episodes: u32,
+    opts: &RenderOptions,
+    out_mp3: &Path,
+) -> Result<RenderReport> {
+    let engine = Engine::load(&opts.engine)?;
+    render_episode_with_engine(&engine, book, ep, total_episodes, opts, out_mp3)
+}
+
+/// Render with a caller-owned engine (the Sprint 3 queue loads once and
+/// reuses it across episodes; `opts.engine` is then only used for the
+/// lexicon/OOV report paths).
+pub fn render_episode_with_engine(
+    engine: &Engine,
     book: &CanonicalBook,
     ep: &EpisodePlanItem,
     total_episodes: u32,
@@ -174,7 +189,6 @@ pub fn render_episode(
     }
 
     // --- synthesize ------------------------------------------------------
-    let engine = Engine::load(&opts.engine)?;
     let sample_rate = engine.sample_rate();
     let start = Instant::now();
     let mut samples: Vec<f32> = Vec::new();

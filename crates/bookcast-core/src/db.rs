@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS settings (
 ";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BookRow {
     pub id: String,
     pub title: String,
@@ -74,6 +75,7 @@ pub struct BookRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EpisodeRow {
     pub id: String,
     pub book_id: String,

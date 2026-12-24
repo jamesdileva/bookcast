@@ -9,9 +9,11 @@
 
 ## Status
 
-🚧 **Sprint 2 done** (sanitizer → Kokoro TTS → FFmpeg mix → tagged MP3 via one
-CLI command; pending human earbuds listen). Sprint 1: EPUB parser + slicer.
-No GUI yet — usable app after Sprint 3 (see roadmap).
+🚧 **Sprint 3 done** (Tauri app: bookshelf, import + editable episode
+preview, generation queue, player with resume/speed/sleep — pending human
+in-app review). Run it with `corepack pnpm tauri dev` (set the Kokoro model
+dir in Settings or `BOOKCAST_MODEL_DIR`). Not yet packaged as an installer
+(Sprint 7).
 
 ## How it works (planned)
 
