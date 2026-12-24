@@ -135,6 +135,9 @@ pub struct EpisodePlanItem {
     /// (§4.2 step 6): the preview must flag it.
     #[serde(default)]
     pub relaxed: bool,
+    /// Excluded in the episode preview (§4.2.1): skipped at confirm time.
+    #[serde(default)]
+    pub excluded: bool,
 }
 
 impl EpisodePlanItem {

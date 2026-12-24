@@ -5,6 +5,7 @@
 //! `slicer` (episode planning, §4.2). The `bookcast` binary in `main.rs` is
 //! the CLI entry point promised by AGENTS.md rule 2.
 
+pub mod db;
 pub mod epub;
 pub mod model;
 pub mod sanitize;

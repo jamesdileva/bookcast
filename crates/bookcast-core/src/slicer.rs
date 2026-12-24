@@ -410,6 +410,7 @@ fn plan_group(
             word_count: part_words,
             part: (k > 1).then_some((part_no, k)),
             relaxed: chosen_relaxed.get(idx).copied().unwrap_or(false),
+            excluded: false,
         });
     }
     let _ = groups_first_section;
@@ -796,5 +797,327 @@ mod tests {
         assert_eq!(plan.episodes[0].title, "Chapter 1 (Part 1 of 3)");
         assert_eq!(plan.episodes[2].title, "Chapter 1 (Part 3 of 3)");
         assert_eq!(plan.episodes[1].part, Some((2, 3)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preview editing (§4.2.1, Sprint 3a): pure operations on an EpisodePlan.
+// The UI calls these; results are re-rendered as the preview table.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditError {
+    IndexOutOfRange,
+    InvalidCut(String),
+    CrossesChapter(String),
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EditError::IndexOutOfRange => write!(f, "episode index out of range"),
+            EditError::InvalidCut(m) => write!(f, "invalid cut: {m}"),
+            EditError::CrossesChapter(m) => write!(f, "cut crosses chapter boundary: {m}"),
+        }
+    }
+}
+impl std::error::Error for EditError {}
+
+fn words_between(book: &CanonicalBook, start: u32, end: u32) -> usize {
+    book.sections
+        .iter()
+        .flat_map(|s| &s.blocks)
+        .filter(|b| b.id() >= start && b.id() <= end)
+        .map(|b| b.word_count())
+        .sum()
+}
+
+fn is_relaxed(target_words: Option<usize>, words: usize) -> bool {
+    match target_words {
+        Some(t) => {
+            let t = t as f64;
+            (words as f64) < MIN_PART_FRACTION * t || (words as f64) > MAX_PART_FRACTION * t
+        }
+        None => words > BY_CHAPTER_SPLIT_WORDS,
+    }
+}
+
+/// Base title with any " (Part i of k)" suffix removed (for re-splitting).
+fn base_title(title: &str) -> String {
+    if let Some(idx) = title.rfind(" (Part ") {
+        if title.ends_with(')') {
+            return title[..idx].to_string();
+        }
+    }
+    title.to_string()
+}
+
+/// Preview numbering: sequential over ALL items (including excluded, which
+/// the UI greys out). Confirm-time numbering (skipping excluded) is the
+/// backend's job when writing episodes.
+pub fn renumber_preview(plan: &mut EpisodePlan) {
+    for (i, ep) in plan.episodes.iter_mut().enumerate() {
+        ep.episode_number = i as u32 + 1;
+    }
+    plan.total_words = plan
+        .episodes
+        .iter()
+        .filter(|e| !e.excluded)
+        .map(|e| e.word_count)
+        .sum();
+}
+
+/// Move the cut after episode `idx` so it ends at `new_end_block`
+/// (inclusive). The cut may move within the episode's own chapter span and
+/// into space before the next episode starts — never across chapters (§4.2).
+pub fn move_cut(
+    plan: &mut EpisodePlan,
+    book: &CanonicalBook,
+    idx: usize,
+    new_end_block: u32,
+) -> Result<(), EditError> {
+    if idx >= plan.episodes.len() {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let (start, old_end) = {
+        let ep = &plan.episodes[idx];
+        (ep.start_block, ep.end_block)
+    };
+    if new_end_block < start {
+        return Err(EditError::InvalidCut(
+            "cut cannot end before the episode starts".into(),
+        ));
+    }
+    if let Some(next) = plan.episodes.get(idx + 1) {
+        if new_end_block >= next.start_block {
+            return Err(EditError::InvalidCut(
+                "cut cannot pass the next episode's first block; merge instead".into(),
+            ));
+        }
+    }
+    let start_sec = book.section_of_block(start);
+    let end_sec = book.section_of_block(old_end);
+    let new_sec = book.section_of_block(new_end_block);
+    match (start_sec, end_sec, new_sec) {
+        (Some(lo), Some(hi), Some(n)) if n >= lo && n <= hi => {}
+        _ => {
+            return Err(EditError::CrossesChapter(format!(
+                "new end block {new_end_block} is outside the episode's chapters"
+            )))
+        }
+    }
+    plan.episodes[idx].end_block = new_end_block;
+    if let Some(next) = plan.episodes.get_mut(idx + 1) {
+        next.start_block = new_end_block + 1;
+        next.chapter_index = new_sec.unwrap();
+    }
+    let (a_words, b_words) = {
+        let a = &plan.episodes[idx];
+        let b = plan.episodes.get(idx + 1);
+        (
+            words_between(book, a.start_block, a.end_block),
+            b.map(|n| words_between(book, n.start_block, n.end_block)),
+        )
+    };
+    plan.episodes[idx].word_count = a_words;
+    plan.episodes[idx].relaxed = is_relaxed(plan.target_words, a_words);
+    if let (Some(n), Some(w)) = (plan.episodes.get_mut(idx + 1), b_words) {
+        n.word_count = w;
+        n.relaxed = is_relaxed(plan.target_words, w);
+    }
+    renumber_preview(plan);
+    Ok(())
+}
+
+/// Merge episodes `idx` and `idx+1` into one (title = first episode's base).
+pub fn merge_episodes(
+    plan: &mut EpisodePlan,
+    book: &CanonicalBook,
+    idx: usize,
+) -> Result<(), EditError> {
+    if idx + 1 >= plan.episodes.len() {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let second = plan.episodes.remove(idx + 1);
+    let first = &mut plan.episodes[idx];
+    first.end_block = second.end_block;
+    first.title = base_title(&first.title.clone());
+    first.part = None;
+    first.word_count = words_between(book, first.start_block, first.end_block);
+    first.excluded = first.excluded && second.excluded;
+    first.relaxed = is_relaxed(plan.target_words, first.word_count);
+    renumber_preview(plan);
+    Ok(())
+}
+
+/// Split episode `idx` so the second part starts at `at_block`.
+pub fn split_episode(
+    plan: &mut EpisodePlan,
+    book: &CanonicalBook,
+    idx: usize,
+    at_block: u32,
+) -> Result<(), EditError> {
+    if idx >= plan.episodes.len() {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let ep = plan.episodes[idx].clone();
+    if at_block <= ep.start_block || at_block > ep.end_block {
+        return Err(EditError::InvalidCut(format!(
+            "split block {at_block} must be within {}..={}",
+            ep.start_block + 1,
+            ep.end_block
+        )));
+    }
+    let new_sec = book
+        .section_of_block(at_block)
+        .ok_or_else(|| EditError::InvalidCut(format!("unknown block {at_block}")))?;
+    let cur_sec_end = book.section_of_block(ep.end_block).unwrap_or(usize::MAX);
+    if new_sec > cur_sec_end {
+        return Err(EditError::CrossesChapter(
+            "split outside episode chapters".into(),
+        ));
+    }
+    let base = base_title(&ep.title);
+    let w1 = words_between(book, ep.start_block, at_block - 1);
+    let w2 = words_between(book, at_block, ep.end_block);
+    {
+        let first = &mut plan.episodes[idx];
+        first.end_block = at_block - 1;
+        first.title = format!("{base} (Part 1 of 2)");
+        first.part = Some((1, 2));
+        first.word_count = w1;
+        first.relaxed = is_relaxed(plan.target_words, w1);
+    }
+    plan.episodes.insert(
+        idx + 1,
+        EpisodePlanItem {
+            episode_number: 0,
+            title: format!("{base} (Part 2 of 2)"),
+            chapter_index: new_sec,
+            start_block: at_block,
+            end_block: ep.end_block,
+            word_count: w2,
+            part: Some((2, 2)),
+            relaxed: is_relaxed(plan.target_words, w2),
+            excluded: ep.excluded,
+        },
+    );
+    renumber_preview(plan);
+    Ok(())
+}
+
+pub fn rename_episode(plan: &mut EpisodePlan, idx: usize, title: &str) -> Result<(), EditError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(EditError::InvalidCut("title cannot be empty".into()));
+    }
+    let Some(ep) = plan.episodes.get_mut(idx) else {
+        return Err(EditError::IndexOutOfRange);
+    };
+    ep.title = title.to_string();
+    Ok(())
+}
+
+pub fn set_excluded(plan: &mut EpisodePlan, idx: usize, excluded: bool) -> Result<(), EditError> {
+    let Some(ep) = plan.episodes.get_mut(idx) else {
+        return Err(EditError::IndexOutOfRange);
+    };
+    ep.excluded = excluded;
+    renumber_preview(plan);
+    Ok(())
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use crate::model::{Block, CanonicalBook, Section, SectionKind, SourceFormat};
+
+    fn make_book(chapters: Vec<Vec<usize>>) -> CanonicalBook {
+        let mut next_id = 0u32;
+        let sections = chapters
+            .iter()
+            .enumerate()
+            .map(|(i, paras)| {
+                let blocks: Vec<Block> = paras
+                    .iter()
+                    .map(|&w| {
+                        let b = Block::Paragraph {
+                            id: next_id,
+                            text: "word ".repeat(w).trim().to_string(),
+                        };
+                        next_id += 1;
+                        b
+                    })
+                    .collect();
+                Section {
+                    index: i,
+                    heading: format!("Chapter {}", i + 1),
+                    kind: SectionKind::Body,
+                    blocks,
+                }
+            })
+            .collect();
+        CanonicalBook {
+            book_id: "edit-test".into(),
+            title: "Edit Test".into(),
+            author: None,
+            source_format: SourceFormat::Epub,
+            detected_mood: "neutral_warm".into(),
+            sections,
+        }
+    }
+
+    fn plan3(book: &CanonicalBook) -> EpisodePlan {
+        plan_book(
+            book,
+            SliceOptions {
+                mode: SliceMode::Preset { target_words: 1000 },
+                include_front_back: false,
+            },
+        )
+    }
+
+    #[test]
+    fn move_cut_shifts_boundary_and_recounts() {
+        let book = make_book(vec![vec![100; 20]]);
+        let mut plan = plan3(&book);
+        assert_eq!(plan.episodes.len(), 2);
+        assert_eq!(plan.episodes[0].word_count, 1000);
+        move_cut(&mut plan, &book, 0, 8).unwrap();
+        assert_eq!(plan.episodes[0].end_block, 8);
+        assert_eq!(plan.episodes[0].word_count, 900);
+        assert_eq!(plan.episodes[1].start_block, 9);
+        assert_eq!(plan.episodes[1].word_count, 1100);
+        assert!(move_cut(&mut plan, &book, 0, 19).is_err());
+    }
+
+    #[test]
+    fn merge_and_split_round_trip() {
+        let book = make_book(vec![vec![100; 20]]);
+        let mut plan = plan3(&book);
+        merge_episodes(&mut plan, &book, 0).unwrap();
+        assert_eq!(plan.episodes.len(), 1);
+        assert_eq!(plan.episodes[0].word_count, 2000);
+        assert_eq!(plan.episodes[0].title, "Chapter 1");
+        split_episode(&mut plan, &book, 0, 10).unwrap();
+        assert_eq!(plan.episodes.len(), 2);
+        assert_eq!(plan.episodes[0].title, "Chapter 1 (Part 1 of 2)");
+        assert_eq!(plan.episodes[1].title, "Chapter 1 (Part 2 of 2)");
+        assert_eq!(plan.episodes[1].start_block, 10);
+        assert!(split_episode(&mut plan, &book, 0, 0).is_err());
+    }
+
+    #[test]
+    fn rename_and_exclude() {
+        let book = make_book(vec![vec![100; 20]]);
+        let mut plan = plan3(&book);
+        rename_episode(&mut plan, 1, "My Title").unwrap();
+        assert_eq!(plan.episodes[1].title, "My Title");
+        assert!(rename_episode(&mut plan, 1, "  ").is_err());
+        set_excluded(&mut plan, 0, true).unwrap();
+        assert!(plan.episodes[0].excluded);
+        assert_eq!(plan.total_words, 1000, "excluded words leave the total");
+        set_excluded(&mut plan, 0, false).unwrap();
+        assert_eq!(plan.total_words, 2000);
     }
 }

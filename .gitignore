@@ -68,3 +68,5 @@ Thumbs.db
 *.part.mp3
 tmp/
 temp/
+# Local render outputs (CLI default -o dir; evidence MP3s live here)
+out/
