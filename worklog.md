@@ -5,6 +5,33 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-23 — Fix: Hot Zone PDF garbled spacing (per-glyph streams + CTM)
+
+**Report:** Hot Zone PDF imported with garbled/spaced-out words in the app.
+
+**Root causes (diagnosed from the PDF's raw content stream)**
+
+1. **CTM ignored**: pages wrap text in `cm` scale/flip transforms with
+   per-glyph `Td` advances. Positions/sizes only make sense in user space.
+2. **False two-column detection**: counting fragments left/right of midline
+   splits ordinary single-column text (which spans both halves) into
+   interleaved half-lines. Replaced with a widest-empty-gutter test.
+3. **Space glyphs trimmed**: per-glyph streams encode spaces as glyphs or
+   as wider advances; trimming destroyed boundaries, width guesses invented
+   others. Now fragments carry true glyph widths (CID `/W`+`/DW`,
+   simple `/Widths`) and joining uses real advances.
+4. `Part One` (spelled-out numeral) wasn't a chapter pattern, so front
+   matter classified as body. Spelled numerals now count (shared classifier).
+
+**Verification:** regression tests (CTM user-space mapping, per-glyph
+joining, spelled chapters) ✓; all 4 local PDFs re-parsed — Hot Zone
+100,143 words clean body text (was 46,964 with half the lines eaten as
+"equations"), Thinking, Fast and Slow 186,099, Knight 862,112, Wolves
+244,592 (matches PyMuPDF's count to within 13 words). fmt/clippy/test
+(root + src-tauri) ✓.
+
+---
+
 ## 2026-12-23 — Sprint 5 done (pending [HUMAN] phone check): export, covers, settings
 
 **Goal:** architecture §9 Sprint 5 — whole-book generate/export, episode

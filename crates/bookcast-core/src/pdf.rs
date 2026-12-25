@@ -207,6 +207,44 @@ struct FontInfo {
     simple: Vec<String>,
     /// CID code -> unicode text (ToUnicode)
     to_unicode: HashMap<u32, String>,
+    /// Glyph widths in 1000-unit em, by byte code (simple) or CID code.
+    /// Used for true advance/space detection on per-glyph streams.
+    widths: HashMap<u32, f64>,
+    /// Fallback width (CID /DW, else Courier 600 / generic 500).
+    default_width: f64,
+}
+
+impl FontInfo {
+    fn unit_width(&self, code: u32) -> f64 {
+        self.widths
+            .get(&code)
+            .copied()
+            .unwrap_or(self.default_width)
+    }
+
+    /// Total advance of `bytes` in text space (glyph space scaled by Tf):
+    /// Σ(width/1000)·Tf. Used for cursor advance and line-join gap checks.
+    fn advance(&self, bytes: &[u8], font_size: f64) -> f64 {
+        let mut total = 0.0;
+        if self.cid {
+            let cl = self.code_len.max(1);
+            for chunk in bytes.chunks(cl) {
+                if chunk.len() < cl {
+                    break;
+                }
+                let mut code: u32 = 0;
+                for &b in chunk {
+                    code = (code << 8) | b as u32;
+                }
+                total += self.unit_width(code);
+            }
+        } else {
+            for &b in bytes {
+                total += self.unit_width(b as u32);
+            }
+        }
+        total / 1000.0 * font_size
+    }
 }
 
 impl FontInfo {
@@ -418,6 +456,93 @@ fn encoding_differences(
     }
 }
 
+/// CID glyph widths: descendant /DW default + /W array entries
+/// (`[c [w...]]` sequential and `[cfirst clast w]` range forms).
+fn cid_widths(doc: &lopdf::Document, font_dict: &lopdf::Dictionary) -> (HashMap<u32, f64>, f64) {
+    let mut widths: HashMap<u32, f64> = HashMap::new();
+    let mut default_width = 1000.0f64;
+    let descendant = dict_get(doc, font_dict, b"DescendantFonts")
+        .and_then(|o| match o {
+            lopdf::Object::Array(a) => a.first().and_then(|f| deref(doc, f)),
+            other => Some(other),
+        })
+        .and_then(|o| match o {
+            lopdf::Object::Dictionary(d) => Some(d),
+            _ => None,
+        });
+    let Some(desc) = descendant else {
+        return (widths, default_width);
+    };
+    if let Some(dw) = dict_get(doc, &desc, b"DW").and_then(|o| as_f64(&o)) {
+        default_width = dw;
+    }
+    if let Some(lopdf::Object::Array(warr)) = dict_get(doc, &desc, b"W") {
+        let nums: Vec<Option<f64>> = warr
+            .iter()
+            .map(|o| match o {
+                lopdf::Object::Array(_) => None,
+                _ => as_f64(o),
+            })
+            .collect();
+        let mut i = 0;
+        while i < warr.len() {
+            let Some(c0) = nums.get(i).copied().flatten() else {
+                i += 1;
+                continue;
+            };
+            match warr.get(i + 1) {
+                Some(lopdf::Object::Array(ws)) => {
+                    for (k, wobj) in ws.iter().enumerate() {
+                        if let Some(w) = as_f64(wobj) {
+                            widths.insert(c0 as u32 + k as u32, w);
+                        }
+                    }
+                    i += 2;
+                }
+                Some(next) => {
+                    if let (Some(c1), Some(w)) = (as_f64(next), warr.get(i + 2).and_then(as_f64)) {
+                        for code in c0 as u32..=c1 as u32 {
+                            widths.insert(code, w);
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    (widths, default_width)
+}
+
+/// Simple-font glyph widths: /FirstChar + /Widths; Courier's fixed 600
+/// default otherwise 500 (standard-14 fonts without /Widths).
+fn simple_widths(font_dict: &lopdf::Dictionary, base_font: &str) -> (HashMap<u32, f64>, f64) {
+    let default_width = if base_font.contains("Courier") {
+        600.0
+    } else {
+        500.0
+    };
+    let mut widths: HashMap<u32, f64> = HashMap::new();
+    let first = font_dict
+        .get(b"FirstChar")
+        .ok()
+        .and_then(|o| match o {
+            lopdf::Object::Integer(n) => Some(*n as u32),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if let Ok(lopdf::Object::Array(arr)) = font_dict.get(b"Widths") {
+        for (i, o) in arr.iter().enumerate() {
+            if let Some(w) = as_f64(o) {
+                widths.insert(first + i as u32, w);
+            }
+        }
+    }
+    (widths, default_width)
+}
+
 fn build_font(doc: &lopdf::Document, font_dict: &lopdf::Dictionary) -> FontInfo {
     let subtype = dict_get(doc, font_dict, b"Subtype")
         .and_then(|o| as_name(&o))
@@ -433,11 +558,14 @@ fn build_font(doc: &lopdf::Document, font_dict: &lopdf::Dictionary) -> FontInfo 
             }
             _ => (HashMap::new(), 2),
         };
+        let (widths, default_width) = cid_widths(doc, font_dict);
         return FontInfo {
             cid: true,
             code_len,
             simple: Vec::new(),
             to_unicode,
+            widths,
+            default_width,
         };
     }
     // Simple font: WinAnsi default table, then Differences overrides.
@@ -457,11 +585,17 @@ fn build_font(doc: &lopdf::Document, font_dict: &lopdf::Dictionary) -> FontInfo 
             }
         }
     }
+    let base_font = dict_get(doc, font_dict, b"BaseFont")
+        .and_then(|o| as_name(&o))
+        .unwrap_or_default();
+    let (widths, default_width) = simple_widths(font_dict, &base_font);
     FontInfo {
         cid: false,
         code_len: 2,
         simple: table,
         to_unicode: HashMap::new(),
+        widths,
+        default_width,
     }
 }
 
@@ -474,6 +608,8 @@ struct Frag {
     x: f64,
     y: f64,
     size: f64,
+    /// Rendered width in user units (sum of glyph widths) — for gap checks.
+    width: f64,
     text: String,
 }
 
@@ -579,6 +715,8 @@ fn extract_fragments(
         code_len: 2,
         simple: (0u8..=255).map(|b| winansi_char(b).to_string()).collect(),
         to_unicode: HashMap::new(),
+        widths: HashMap::new(),
+        default_width: 500.0,
     };
 
     let content_bytes = inherited_object(doc, page_dict, b"Contents")
@@ -597,11 +735,47 @@ fn extract_fragments(
     // Td/T* offsets must be scaled by it (textbook PDFs do this).
     let (mut tm_sx, mut tm_sy) = (1.0f64, 1.0f64);
     let eff_size = |cur_size: f64, sx: f64, sy: f64| cur_size * (sx.abs() + sy.abs()) / 2.0;
-
-    let est_width = |text: &str, size: f64| text.chars().count() as f64 * size * 0.5;
+    // CTM [a b c d e f] + q/Q stack. Real-world PDFs wrap text in cm scale/
+    // flip transforms (e.g. ".24 0 0 -.24 0 792 cm" then a nested 3.125
+    // scale): positions/sizes are only meaningful in user space, so every
+    // fragment is mapped through the CTM before heuristics see it.
+    let mut ctm: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut ctm_stack: Vec<[f64; 6]> = Vec::new();
+    let mat_mul = |m: [f64; 6], c: [f64; 6]| -> [f64; 6] {
+        // PDF concatenation: result = m × c (apply m first, then c)
+        [
+            m[0] * c[0] + m[1] * c[2],
+            m[0] * c[1] + m[1] * c[3],
+            m[2] * c[0] + m[3] * c[2],
+            m[2] * c[1] + m[3] * c[3],
+            m[4] * c[0] + m[5] * c[2] + c[4],
+            m[4] * c[1] + m[5] * c[3] + c[5],
+        ]
+    };
+    let apply_ctm = |ctm: &[f64; 6], x: f64, y: f64| {
+        (
+            ctm[0] * x + ctm[2] * y + ctm[4],
+            ctm[1] * x + ctm[3] * y + ctm[5],
+        )
+    };
 
     for op in &content.operations {
         match op.operator.as_str() {
+            "cm" => {
+                if op.operands.len() >= 6 {
+                    let v: Vec<f64> = op.operands[..6].iter().filter_map(as_f64).collect();
+                    if v.len() == 6 {
+                        let m: [f64; 6] = [v[0], v[1], v[2], v[3], v[4], v[5]];
+                        ctm = mat_mul(m, ctm);
+                    }
+                }
+            }
+            "q" => ctm_stack.push(ctm),
+            "Q" => {
+                if let Some(prev) = ctm_stack.pop() {
+                    ctm = prev;
+                }
+            }
             "BT" => {
                 line_x = 0.0;
                 line_y = 0.0;
@@ -670,15 +844,20 @@ fn extract_fragments(
                     let font = fonts.get(&cur_font).unwrap_or(&default_font);
                     let text = font.decode(&bytes);
                     if !text.trim().is_empty() {
-                        let es = eff_size(cur_size, tm_sx, tm_sy);
-                        let w = est_width(&text, es);
+                        let ctm_sx = (ctm[0] * ctm[0] + ctm[1] * ctm[1]).sqrt();
+                        let ctm_sy = (ctm[2] * ctm[2] + ctm[3] * ctm[3]).sqrt();
+                        let es = eff_size(cur_size, tm_sx, tm_sy) * (ctm_sx + ctm_sy) / 2.0;
+                        let (ux, uy) = apply_ctm(&ctm, cur_x, cur_y);
+                        let adv_text = font.advance(&bytes, cur_size);
+                        let width_user = adv_text * tm_sx.abs() * ctm_sx;
                         frags.push(Frag {
-                            x: cur_x,
-                            y: cur_y,
+                            x: ux,
+                            y: uy,
                             size: es,
+                            width: width_user,
                             text,
                         });
-                        cur_x += w;
+                        cur_x += adv_text * tm_sx;
                     }
                 }
             }
@@ -686,29 +865,42 @@ fn extract_fragments(
                 if let Some(lopdf::Object::Array(parts)) = op.operands.first() {
                     let font = fonts.get(&cur_font).unwrap_or(&default_font);
                     let mut text = String::new();
+                    let mut adv_text = 0.0f64;
                     for part in parts {
                         match part {
                             lopdf::Object::String(b, _) => {
                                 text.push_str(&font.decode(b));
+                                adv_text += font.advance(b, cur_size);
                             }
-                            lopdf::Object::Integer(adj) if *adj < -200 => {
-                                text.push(' ');
+                            lopdf::Object::Integer(adj) => {
+                                adv_text -= *adj as f64 / 1000.0 * cur_size;
+                                if *adj < -200 {
+                                    text.push(' ');
+                                }
                             }
-                            lopdf::Object::Real(adj) if *adj < -200.0 => {
-                                text.push(' ');
+                            lopdf::Object::Real(adj) => {
+                                adv_text -= *adj / 1000.0 * cur_size;
+                                if *adj < -200.0 {
+                                    text.push(' ');
+                                }
                             }
                             _ => {}
                         }
                     }
                     if !text.trim().is_empty() {
-                        let es = eff_size(cur_size, tm_sx, tm_sy);
+                        let ctm_sx = (ctm[0] * ctm[0] + ctm[1] * ctm[1]).sqrt();
+                        let ctm_sy = (ctm[2] * ctm[2] + ctm[3] * ctm[3]).sqrt();
+                        let es = eff_size(cur_size, tm_sx, tm_sy) * (ctm_sx + ctm_sy) / 2.0;
+                        let (ux, uy) = apply_ctm(&ctm, cur_x, cur_y);
+                        let width_user = adv_text * tm_sx.abs() * ctm_sx;
                         frags.push(Frag {
-                            x: cur_x,
-                            y: cur_y,
+                            x: ux,
+                            y: uy,
                             size: es,
+                            width: width_user,
                             text: text.clone(),
                         });
-                        cur_x += est_width(&text, es);
+                        cur_x += adv_text * tm_sx;
                     }
                 }
             }
@@ -729,26 +921,55 @@ impl AsF64Opt for lopdf::Object {
 
 /// Group fragments into lines with Trap-1 column ordering.
 fn fragments_to_lines(frags: Vec<Frag>, width: f64, page_idx: usize) -> Vec<Line> {
-    let frags: Vec<Frag> = frags
-        .into_iter()
-        .filter(|f| !f.text.trim().is_empty())
-        .collect();
+    // NOTE: whitespace-only fragments are kept: per-glyph streams (e.g. the
+    // Hot Zone PDF) encode word spaces as their own glyph fragments, and
+    // trimming them here was deleting every word boundary.
     if frags.is_empty() {
         return Vec::new();
     }
-    let left_count = frags.iter().filter(|f| f.x < 0.48 * width).count();
-    let right_count = frags.iter().filter(|f| f.x > 0.52 * width).count();
-    let total = frags.len();
-    let two_col = left_count >= 3
-        && right_count >= 3
-        && left_count as f64 >= 0.15 * total as f64
-        && right_count as f64 >= 0.15 * total as f64;
+    // Two-column detection via a genuine gutter: the widest empty vertical
+    // band in the page's middle region that no fragment crosses. (Counting
+    // frags left/right of midline false-positives on ordinary single-column
+    // text, which spans both halves — the Hot Zone opener bug.)
+    let gutter: Option<(f64, f64)> = {
+        let mut intervals: Vec<(f64, f64)> = frags
+            .iter()
+            .map(|f| (f.x, f.x + f.width.max(0.0)))
+            .collect();
+        intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut best: Option<(f64, f64)> = None;
+        let mut max_end = f64::MIN;
+        for &(sx, ex) in &intervals {
+            if sx > max_end && max_end != f64::MIN {
+                let (g0, g1) = (max_end, sx);
+                if g0 >= 0.25 * width
+                    && g1 <= 0.78 * width
+                    && (g1 - g0) >= (0.02 * width).max(12.0)
+                    && best.is_none_or(|(bg0, bg1)| g1 - g0 > bg1 - bg0)
+                {
+                    best = Some((g0, g1));
+                }
+            }
+            if ex > max_end {
+                max_end = ex;
+            }
+        }
+        best.filter(|(g0, g1)| {
+            let total = frags.len();
+            let left = frags.iter().filter(|f| f.x + f.width <= *g0 + 0.01).count();
+            let right = frags.iter().filter(|f| f.x >= *g1 - 0.01).count();
+            total >= 6
+                && left >= 3
+                && right >= 3
+                && (left as f64) >= 0.15 * total as f64
+                && (right as f64) >= 0.15 * total as f64
+        })
+    };
 
     let col_of = |f: &Frag| -> u8 {
-        if two_col && f.x > 0.52 * width {
-            1
-        } else {
-            0
+        match gutter {
+            Some((_, g1)) if f.x >= g1 - 0.01 => 1,
+            _ => 0,
         }
     };
     let col_left: [f64; 2] = {
@@ -771,12 +992,35 @@ fn fragments_to_lines(frags: Vec<Frag>, width: f64, page_idx: usize) -> Vec<Line
     });
 
     // Partition sorted frags into line groups, then render each group.
+    // A new group starts on column change, baseline jump, OR a large
+    // horizontal gap (side-by-side blocks sharing a baseline must not
+    // interleave into one line).
     let mut groups: Vec<(u8, f64, Vec<Frag>)> = Vec::new();
     for f in sorted {
         let c = col_of(&f);
-        let same_line = groups
-            .last()
-            .is_some_and(|(gc, gy, _)| *gc == c && (f.y - gy).abs() <= (f.size * 0.35).max(2.0));
+        // Whitespace-only glyphs attach to the previous group (same column):
+        // their y can jitter by a hair, and losing them loses word spaces.
+        if f.text.trim().is_empty() {
+            if let Some(last) = groups.last_mut() {
+                if last.0 == c {
+                    last.2.push(f);
+                    continue;
+                }
+            }
+        }
+        let same_line = groups.last().is_some_and(|(gc, gy, gfrags)| {
+            if *gc != c || (f.y - gy).abs() > (f.size * 0.35).max(2.0) {
+                return false;
+            }
+            match gfrags.last() {
+                Some(last_f) => {
+                    let prev_end =
+                        last_f.x + last_f.text.chars().count() as f64 * last_f.size * 0.5;
+                    f.x - prev_end <= f.size * 2.2
+                }
+                None => true,
+            }
+        });
         if same_line {
             groups.last_mut().expect("group exists").2.push(f);
         } else {
@@ -788,14 +1032,30 @@ fn fragments_to_lines(frags: Vec<Frag>, width: f64, page_idx: usize) -> Vec<Line
     for (col, gy, mut group) in groups {
         group.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
         let size = group.iter().map(|f| f.size).fold(0.0f64, f64::max);
+        // Joining uses each fragment's true rendered width (from font
+        // metrics): a word space is a gap beyond the previous glyph's real
+        // advance. Space glyphs (per-glyph streams) also force a boundary.
         let mut text = String::new();
         let mut prev_end = f64::MIN;
+        let mut pending_space = false;
         for f in group.iter() {
-            if !text.is_empty() && f.x - prev_end > size * 0.28 {
-                text.push(' ');
+            let trimmed = f.text.trim();
+            if trimmed.is_empty() {
+                // space glyph (or whitespace-only fragment): word boundary
+                pending_space = true;
+                continue;
             }
-            text.push_str(f.text.trim());
-            prev_end = f.x + f.text.chars().count() as f64 * f.size * 0.5;
+            if !text.is_empty() {
+                let need_space = pending_space
+                    || f.text.starts_with(char::is_whitespace)
+                    || (f.x - prev_end) > size * 0.18;
+                if need_space {
+                    text.push(' ');
+                }
+            }
+            text.push_str(trimmed);
+            pending_space = f.text.ends_with(char::is_whitespace);
+            prev_end = f.x + f.width;
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if !text.is_empty() {
@@ -1148,7 +1408,20 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
                 // ensure_section with heading (below) — push if not duplicate-empty
                 raw_sections.push((heading.clone(), Vec::new()));
                 prev_line = None;
-                if use_outline && li == 0 && line.text.to_lowercase() == heading.to_lowercase() {
+                if use_outline
+                    && li == 0
+                    && line
+                        .text
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        .to_lowercase()
+                        == heading
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .to_lowercase()
+                {
                     continue; // repeated chapter title line consumed as heading
                 }
                 if !use_outline {
@@ -1579,6 +1852,128 @@ mod tests {
         let (map2, _) = parse_cmap(cmap2);
         assert_eq!(map2.get(&0x10).map(|s| s.as_str()), Some("A"));
         assert_eq!(map2.get(&0x12).map(|s| s.as_str()), Some("C"));
+    }
+
+    #[test]
+    fn spelled_out_part_headings_are_chapters() {
+        // Regression (Hot Zone diagnosis): "Part One" must classify as a
+        // chapter boundary or all front matter becomes body.
+        assert!(crate::epub::heading_is_chapter("Part One"));
+        assert!(crate::epub::heading_is_chapter("Part IV: Laws"));
+        assert!(crate::epub::heading_is_chapter("Chapter Twelve"));
+        assert!(!crate::epub::heading_is_chapter(
+            "Other Books by This Author"
+        ));
+        assert!(!crate::epub::heading_is_chapter("Part of the Journey"));
+    }
+
+    #[test]
+    fn ctm_transform_maps_fragments_to_user_space() {
+        // Regression (Hot Zone diagnosis): content wrapped in cm scale/
+        // translate must yield user-space positions/sizes, or column and
+        // gap heuristics break (words glued/split).
+        let mut doc = lopdf::Document::with_version("1.5");
+        let font_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec()),
+            "Subtype" => Object::Name(b"Type1".to_vec()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+            "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
+        });
+        let pages_id = doc.new_object_id();
+        let content = "0.5 0 0 0.5 0 400 cm\nBT /F1 20 Tf 1 0 0 1 100 600 Tm (Hello) Tj 60 0 Td (world) Tj ET\n";
+        let content_id = make_stream(&mut doc, content);
+        let fonts = dictionary! { "F1" => font_id };
+        let pid = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Page".to_vec()),
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => fonts },
+            "Contents" => content_id,
+        });
+        let page_dict = match doc.get_object(pid).unwrap() {
+            Object::Dictionary(d) => d.clone(),
+            _ => panic!("page dict"),
+        };
+        let (frags, (width, _)) = extract_fragments(&doc, &page_dict);
+        assert_eq!(width, 612.0);
+        assert_eq!(frags.len(), 2, "frags: {frags:?}");
+        // user space: x = 0.5*100 = 50, y = 0.5*600 + 400 = 700, size = 20*1*0.5 = 10
+        assert!((frags[0].x - 50.0).abs() < 0.01, "x0={}", frags[0].x);
+        assert!((frags[0].y - 700.0).abs() < 0.01, "y0={}", frags[0].y);
+        assert!(
+            (frags[0].size - 10.0).abs() < 0.01,
+            "size={}",
+            frags[0].size
+        );
+        // Td 60 in text space -> +30 user units
+        assert!((frags[1].x - 80.0).abs() < 0.01, "x1={}", frags[1].x);
+        assert_eq!(frags[0].text, "Hello");
+        assert_eq!(frags[1].text, "world");
+    }
+
+    #[test]
+    fn per_glyph_stream_keeps_word_spaces() {
+        // Regression (Hot Zone diagnosis): generators that emit one glyph
+        // per Tj (space = its own glyph) lost every word boundary when
+        // fragments were trimmed, and gained fake ones from width estimates.
+        let mut doc = lopdf::Document::with_version("1.5");
+        let font_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec()),
+            "Subtype" => Object::Name(b"Type1".to_vec()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+            "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
+        });
+        let pages_id = doc.new_object_id();
+        let glyphs = ["H", "e", "l", "l", "o", " ", "w", "o", "r", "l", "d"];
+        let mut content = String::from("BT /F1 12 Tf 1 0 0 1 50 700 Tm");
+        for (i, g) in glyphs.iter().enumerate() {
+            if i > 0 {
+                content.push_str(" 7 0 Td");
+            }
+            content.push_str(&format!(" ({g}) Tj"));
+        }
+        content.push_str(" ET\nBT /F1 12 Tf 1 0 0 1 50 680 Tm (This second line gives the page enough text to not look scanned at all.) Tj ET\n");
+        let content_id = make_stream(&mut doc, &content);
+        let fonts = dictionary! { "F1" => font_id };
+        let pid = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Page".to_vec()),
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => fonts },
+            "Contents" => content_id,
+        });
+        doc.set_object(
+            pages_id,
+            dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec()),
+                "Kids" => vec![Object::Reference(pid)],
+                "Count" => 1i64,
+            },
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut buf = Cursor::new(Vec::new());
+        doc.save_to(&mut buf).unwrap();
+        let (book, _report) = parse_pdf_bytes(&buf.into_inner()).expect("per-glyph pdf parses");
+        let text: Vec<String> = book
+            .sections
+            .iter()
+            .flat_map(|s| &s.blocks)
+            .filter_map(|b| b.text().map(str::to_string))
+            .collect();
+        assert!(
+            text.iter().any(|t| t.starts_with("Hello world")),
+            "expected clean joining, got: {text:?}"
+        );
+        assert!(
+            !text
+                .iter()
+                .any(|t| t.contains("H e l l o") || t.contains("Helloworld")),
+            "glyphs spaced or glued: {text:?}"
+        );
     }
 
     #[test]

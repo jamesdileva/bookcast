@@ -763,6 +763,32 @@ pub(crate) fn heading_is_chapter(heading: &str) -> bool {
             if !first.is_empty() && first.chars().all(|c| "ivxlcdm".contains(c)) {
                 return true;
             }
+            // Spelled-out numbers ("Part One", "Chapter Twelve") count too.
+            const SPELLED: &[&str] = &[
+                "one",
+                "two",
+                "three",
+                "four",
+                "five",
+                "six",
+                "seven",
+                "eight",
+                "nine",
+                "ten",
+                "eleven",
+                "twelve",
+                "thirteen",
+                "fourteen",
+                "fifteen",
+                "sixteen",
+                "seventeen",
+                "eighteen",
+                "nineteen",
+                "twenty",
+            ];
+            if SPELLED.contains(&first) {
+                return true;
+            }
             if !first.is_empty() && first.len() > 1 && kw == "chapter" {
                 return true;
             }
