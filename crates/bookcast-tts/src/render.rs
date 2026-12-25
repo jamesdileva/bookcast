@@ -57,6 +57,8 @@ pub struct RenderOptions {
     pub ambience: Option<PathBuf>,
     pub ambience_volume: f64,
     pub cover: Option<PathBuf>,
+    /// Generate a per-episode cover (Sprint 5) when `cover` is None.
+    pub generate_cover: bool,
     /// ffmpeg binary name/path (default "ffmpeg" on PATH).
     pub ffmpeg: String,
     /// Staging dir for speech.wav (created if missing; wav removed after).
@@ -74,6 +76,7 @@ impl RenderOptions {
             ambience: None,
             ambience_volume: 0.12,
             cover: None,
+            generate_cover: false,
             ffmpeg: "ffmpeg".into(),
             work_dir: work_dir.into(),
             pronunciation: Vec::new(),
@@ -253,11 +256,31 @@ pub fn render_episode_with_engine(
         let stem = name.strip_suffix(".mp3").unwrap_or(&name).to_string();
         out_mp3.with_file_name(format!("{stem}.part.mp3"))
     };
+    // Cover: explicit path wins; otherwise optionally generate per-episode art.
+    let generated_cover: Option<PathBuf> = if opts.cover.is_none() && opts.generate_cover {
+        let p = opts
+            .work_dir
+            .join(format!("cover-ep{:03}.png", ep.episode_number));
+        let png = crate::cover::generate_cover_png(&crate::cover::CoverSpec {
+            title: &ep.title,
+            episode_number: ep.episode_number,
+            total_episodes,
+            mood: &book.detected_mood,
+        });
+        match std::fs::write(&p, &png) {
+            Ok(()) => Some(p),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let cover = opts.cover.clone().or_else(|| generated_cover.clone());
+
     let mix = MixOptions {
         speech_wav: speech_wav.clone(),
         ambience: opts.ambience.clone(),
         ambience_volume: opts.ambience_volume,
-        cover: opts.cover.clone(),
+        cover,
         title: ep.title.clone(),
         album: book.title.clone(),
         track: format!("{}/{}", ep.episode_number, total_episodes),
@@ -267,6 +290,9 @@ pub fn render_episode_with_engine(
     };
     let mix_result = mixer::run_ffmpeg(&opts.ffmpeg, &mix);
     let _ = std::fs::remove_file(&speech_wav);
+    if let Some(p) = &generated_cover {
+        let _ = std::fs::remove_file(p);
+    }
     mix_result?;
 
     std::fs::rename(&part_mp3, out_mp3).map_err(|e| {

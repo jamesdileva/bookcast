@@ -99,6 +99,19 @@ pub struct SettingsDto {
     pub threads: i32,
     pub target_minutes: f64,
     pub ambience_path: Option<String>,
+    /// Defaults applied to newly imported books.
+    pub default_narrator_voice: String,
+    pub default_host_voice: String,
+    pub default_ambience_volume: f64,
+    pub pronunciation_pairs: Vec<queue::PronunciationPair>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportReport {
+    pub dir: String,
+    pub exported: Vec<String>,
+    pub skipped: Vec<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -375,6 +388,25 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
     let parsed_json = serde_json::to_string_pretty(&book).map_err(serr)?;
     std::fs::write(dir.join("parsed_book.json"), parsed_json).map_err(serr)?;
 
+    let (default_narrator, default_host, default_volume) = {
+        let db = db_lock(&state);
+        let pick = |key: &str, fallback: &str| {
+            db.get_setting(key)
+                .ok()
+                .flatten()
+                .filter(|v| bookcast_tts::engine::voice_by_name(v).is_some())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        (
+            pick("default_narrator_voice", "af_bella"),
+            pick("default_host_voice", "am_adam"),
+            db.get_setting("default_ambience_volume")
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.12),
+        )
+    };
     let row = BookRow {
         id: book_id.clone(),
         title: book.title.clone(),
@@ -382,9 +414,9 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
         source_path: stored_source.to_string_lossy().into_owned(),
         cover_path: None,
         mood_preset: book.detected_mood.clone(),
-        narrator_voice: "af_bella".into(),
-        host_voice: "am_adam".into(),
-        ambience_volume: 0.12,
+        narrator_voice: default_narrator,
+        host_voice: default_host,
+        ambience_volume: default_volume,
         file_hash: Some(file_hash),
         target_minutes: Some(minutes),
         plan_confirmed: false,
@@ -662,6 +694,16 @@ async fn get_settings(state: State<'_, AppState>) -> CmdResult<SettingsDto> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(9.0),
         ambience_path: get("ambience_path"),
+        default_narrator_voice: get("default_narrator_voice")
+            .filter(|v| bookcast_tts::engine::voice_by_name(v).is_some())
+            .unwrap_or_else(|| "af_bella".into()),
+        default_host_voice: get("default_host_voice")
+            .filter(|v| bookcast_tts::engine::voice_by_name(v).is_some())
+            .unwrap_or_else(|| "am_adam".into()),
+        default_ambience_volume: get("default_ambience_volume")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.12),
+        pronunciation_pairs: queue::pronunciation_pairs_setting(&db),
     })
 }
 
@@ -671,6 +713,10 @@ const ALLOWED_SETTINGS: &[&str] = &[
     "threads",
     "target_minutes",
     "ambience_path",
+    "default_narrator_voice",
+    "default_host_voice",
+    "default_ambience_volume",
+    "pronunciation_pairs",
 ];
 
 #[tauri::command]
@@ -678,8 +724,50 @@ async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> 
     if !ALLOWED_SETTINGS.contains(&key.as_str()) {
         return Err(format!("unknown setting '{key}'"));
     }
+    if (key == "default_narrator_voice" || key == "default_host_voice")
+        && bookcast_tts::engine::voice_by_name(&value).is_none()
+    {
+        return Err(format!("unknown voice '{value}'"));
+    }
     let db = db_lock(&state);
     db.set_setting(&key, &value).map_err(serr)
+}
+
+/// Copy every ready episode MP3 into `out_dir` as `001 - Title.mp3` (Trap 14).
+#[tauri::command]
+async fn export_book(
+    state: State<'_, AppState>,
+    book_id: String,
+    out_dir: String,
+) -> CmdResult<ExportReport> {
+    let dir = PathBuf::from(&out_dir);
+    std::fs::create_dir_all(&dir).map_err(serr)?;
+    let eps = {
+        let db = db_lock(&state);
+        db.list_episodes(&book_id).map_err(serr)?
+    };
+    let mut report = ExportReport {
+        dir: out_dir.clone(),
+        exported: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for ep in &eps {
+        let ready = ep.status == "ready"
+            && ep
+                .audio_path
+                .as_ref()
+                .is_some_and(|p| Path::new(p).exists());
+        if ready {
+            let name = bookcast_core::export::episode_filename(ep.episode_number as u32, &ep.title);
+            let src = ep.audio_path.as_ref().expect("checked ready");
+            std::fs::copy(src, dir.join(&name))
+                .map_err(|e| format!("copy {}: {e}", dir.display()))?;
+            report.exported.push(name);
+        } else {
+            report.skipped.push(ep.episode_number);
+        }
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -771,6 +859,7 @@ pub fn run() {
             set_setting,
             set_book_voices,
             voices,
+            export_book,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LoreCast");

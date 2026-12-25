@@ -5,6 +5,47 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-23 — Sprint 5 done (pending [HUMAN] phone check): export, covers, settings
+
+**Goal:** architecture §9 Sprint 5 — whole-book generate/export, episode
+covers, settings page, pronunciation list. Plan/results:
+[`docs/sprints/05-export-covers-settings.md`](docs/sprints/05-export-covers-settings.md).
+
+**Decisions (with why)**
+
+- **Export copies, never moves**; only `ready` episodes with files on disk
+  export, the rest are reported skipped by number. Naming is a pure core
+  helper (`episode_filename`): zero-padded, illegal chars → spaces,
+  100-char title cap, empty-title fallback — phone-sortable per Trap 14.
+- **Covers are generated, not drawn with a font crate (yet):** a dependency-
+  free PNG encoder (stored zlib blocks + hand CRC32/Adler32) renders mood
+  gradients with blocky "EP n" numerals. Deterministic, CI-safe, no system
+  font dependency. Title text on covers is deferred polish; MP3 tags carry
+  titles. Queue auto-generates when a book lacks a cover image.
+- **Settings defaults land at import** (narrator/host/volume validated
+  against the voice table, falling back to Sprint 0 picks), so existing
+  books are never silently re-voiced. Pronunciation pairs are one JSON
+  setting parsed at queue time (invalid JSON → empty, never a render
+  failure).
+
+**Verification:** fmt/clippy/test root + src-tauri ✓ (49 Rust tests incl.
+export naming, cover PNG structure/determinism, pronunciation parsing) ·
+`pnpm typecheck`/`build` ✓. Evidence render with `--generate-cover`:
+288.6 s MP3, RTF 0.32, attached png 600×600 cover verified via ffprobe
+(local copy `out/sprint5-evidence-ep01.mp3`, gitignored).
+
+**[HUMAN] open:** export a finished book in-app → phone: order/titles/
+covers right in your player? Covers legible/sensible? (Sprint 3/4 items —
+cut review, earbuds, PDF listenable — still open underneath; batch them in
+one app session.)
+
+**Next:** Sprint 6 — Ollama (mood/titles/recaps/cut-assist, all optional
+with graceful offline fallback). Then Sprint 7 release (licences incl.
+espeak-ng GPL review, installer with bundled model/ffmpeg/pdfium-less
+resources).
+
+---
+
 ## 2026-12-23 — Sprint 4 done (pending [HUMAN] PDF listenable check): PDF → CanonicalBook
 
 **Goal:** architecture §9 Sprint 4 — PDF columns/headers/hyphenation/

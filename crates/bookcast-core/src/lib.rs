@@ -7,6 +7,7 @@
 
 pub mod db;
 pub mod epub;
+pub mod export;
 pub mod model;
 pub mod pdf;
 pub mod sanitize;

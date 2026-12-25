@@ -6,7 +6,7 @@ use bookcast_core::db::{render_hash, BookRow, Db, EpisodeRow};
 use bookcast_core::model::{CanonicalBook, EpisodePlanItem};
 use bookcast_tts::engine::{voice_by_name, Engine, EngineConfig};
 use bookcast_tts::render::{render_episode_with_engine, RenderOptions};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -169,6 +169,33 @@ pub fn no_model_message(searched: &[PathBuf]) -> String {
          Searched: {}",
         shown.join("; ")
     )
+}
+
+/// One pronunciation pair (`find` → `say as`, §4.3/Sprint 5 settings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PronunciationPair {
+    pub find: String,
+    pub say: String,
+}
+
+/// Parse the `pronunciation_pairs` setting (JSON array; invalid → empty).
+pub fn parse_pronunciation_pairs(json: &str) -> Vec<(String, String)> {
+    serde_json::from_str::<Vec<PronunciationPair>>(json)
+        .map(|v| v.into_iter().map(|p| (p.find, p.say)).collect())
+        .unwrap_or_default()
+}
+
+pub fn pronunciation_pairs_setting(db: &Db) -> Vec<PronunciationPair> {
+    db.get_setting("pronunciation_pairs")
+        .ok()
+        .flatten()
+        .map(|s| {
+            parse_pronunciation_pairs(&s)
+                .into_iter()
+                .map(|(find, say)| PronunciationPair { find, say })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn effective_threads(db: &Db) -> i32 {
@@ -411,17 +438,27 @@ async fn process_one(
         vec!["lexicon-us-en.txt".into(), "lexicon-zh.txt".into()]
     };
 
+    let pronunciation = {
+        let db = shared.db.lock().unwrap();
+        pronunciation_pairs_setting(&db)
+            .into_iter()
+            .map(|p| (p.find, p.say))
+            .collect::<Vec<_>>()
+    };
     let mut opts = RenderOptions::new(engine_cfg.clone(), shared.data_dir.join("work"));
     opts.narrator = narrator;
     opts.host = host;
     opts.ambience = ambience;
     opts.ambience_volume = book_row.ambience_volume;
+    opts.pronunciation = pronunciation;
     opts.ffmpeg = ffmpeg;
     opts.cover = book_row
         .cover_path
         .as_ref()
         .map(PathBuf::from)
         .filter(|p| p.exists());
+    // No book cover yet (extraction is later polish): generate art per episode.
+    opts.generate_cover = opts.cover.is_none();
 
     {
         let db = shared.db.lock().unwrap();
@@ -535,6 +572,19 @@ mod tests {
         let (found2, _) = auto_detect(&root, &root.join("bin"));
         assert_eq!(found2.as_deref(), Some(model.as_path()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pronunciation_pairs_parse() {
+        let v = parse_pronunciation_pairs(
+            r#"[{"find":"Marta","say":"Mar-tah"},{"find":"x","say":"y"}]"#,
+        );
+        assert_eq!(
+            v,
+            vec![("Marta".into(), "Mar-tah".into()), ("x".into(), "y".into())]
+        );
+        assert!(parse_pronunciation_pairs("not json").is_empty());
+        assert!(parse_pronunciation_pairs("").is_empty());
     }
 
     #[test]

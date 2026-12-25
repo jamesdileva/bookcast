@@ -82,6 +82,11 @@ export type ImportResult =
   | { kind: "preview"; preview: PreviewDto }
   | { kind: "duplicate"; bookId: string };
 
+export interface PronPair {
+  find: string;
+  say: string;
+}
+
 export interface SettingsDto {
   modelDir: string | null;
   modelDirSource: "setting" | "env" | "auto" | null;
@@ -89,6 +94,16 @@ export interface SettingsDto {
   threads: number;
   targetMinutes: number;
   ambiencePath: string | null;
+  defaultNarratorVoice: string;
+  defaultHostVoice: string;
+  defaultAmbienceVolume: number;
+  pronunciationPairs: PronPair[];
+}
+
+export interface ExportReport {
+  dir: string;
+  exported: string[];
+  skipped: number[];
 }
 
 export interface VoiceDto {
@@ -131,4 +146,6 @@ export const api = {
     ambienceVolume: number | null,
   ) => invoke<BookRow>("set_book_voices", { bookId, narrator, host, ambienceVolume }),
   voices: () => invoke<VoiceDto[]>("voices"),
+  exportBook: (bookId: string, outDir: string) =>
+    invoke<ExportReport>("export_book", { bookId, outDir }),
 };

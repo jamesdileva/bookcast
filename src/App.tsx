@@ -503,6 +503,7 @@ export default function App() {
       {showSettings && settings && (
         <SettingsPanel
           settings={settings}
+          voices={voices}
           onClose={() => setShowSettings(false)}
           onSaved={async () => {
             try {
@@ -595,6 +596,25 @@ function EpisodeList({
   onDelete: () => void;
   onError: (e: unknown) => void;
 }) {
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
+
+  const doExport = async () => {
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked !== "string") return;
+      const r = await api.exportBook(book.id, picked);
+      setExportMsg(
+        `Exported ${r.exported.length} MP3 file(s) to ${r.dir}${
+          r.skipped.length > 0
+            ? ` — skipped ${r.skipped.length} not-yet-rendered episode(s): ${r.skipped.join(", ")}`
+            : ""
+        }`,
+      );
+    } catch (e) {
+      onError(e);
+    }
+  };
+
   const saveVoices = async (narrator: string, host: string, volume: number) => {
     try {
       const updated = await api.setBookVoices(book.id, narrator, host, volume);
@@ -649,6 +669,12 @@ function EpisodeList({
               Generate whole book
             </button>
             <button
+              className="rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500"
+              onClick={() => void doExport()}
+            >
+              Export season…
+            </button>
+            <button
               className="rounded-md bg-red-900/70 px-3 py-1.5 text-sm text-red-200 hover:bg-red-900"
               onClick={onDelete}
             >
@@ -658,6 +684,11 @@ function EpisodeList({
         </div>
       </div>
 
+      {exportMsg && (
+        <div className="border-b border-emerald-900 bg-emerald-950/60 px-4 py-2 text-sm text-emerald-200">
+          {exportMsg}
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
         {episodes.length === 0 && (
           <p className="p-4 text-sm text-slate-400">
@@ -894,16 +925,21 @@ function PreviewEditor({
 
 function SettingsPanel({
   settings,
+  voices,
   onClose,
   onSaved,
   onError,
 }: {
   settings: SettingsDto;
+  voices: VoiceDto[];
   onClose: () => void;
   onSaved: () => void;
   onError: (e: unknown) => void;
 }) {
   const [draft, setDraft] = useState(settings);
+  const [pronText, setPronText] = useState(
+    () => settings.pronunciationPairs.map((p) => `${p.find} = ${p.say}`).join("\n"),
+  );
   const browseModelDir = async () => {
     try {
       const picked = await open({ directory: true, multiple: false });
@@ -930,6 +966,21 @@ function SettingsPanel({
       await api.setSetting("threads", String(draft.threads));
       await api.setSetting("target_minutes", String(draft.targetMinutes));
       await api.setSetting("ambience_path", draft.ambiencePath ?? "");
+      await api.setSetting("default_narrator_voice", draft.defaultNarratorVoice);
+      await api.setSetting("default_host_voice", draft.defaultHostVoice);
+      await api.setSetting("default_ambience_volume", String(draft.defaultAmbienceVolume));
+      const pairs = pronText
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          const eq = l.indexOf("=");
+          return eq > 0
+            ? { find: l.slice(0, eq).trim(), say: l.slice(eq + 1).trim() }
+            : null;
+        })
+        .filter((p): p is { find: string; say: string } => p !== null && p.say.length > 0);
+      await api.setSetting("pronunciation_pairs", JSON.stringify(pairs));
       onSaved();
       onClose();
     } catch (e) {
@@ -1029,6 +1080,47 @@ function SettingsPanel({
           </span>
           <span className="mt-0.5 block text-[11px] text-slate-500">
             Optional bed mixed at each book's volume. Empty = voice only.
+          </span>
+        </label>
+        <VoiceSelect
+          label="Default narrator"
+          value={draft.defaultNarratorVoice}
+          voices={voices}
+          onChange={(name) => setDraft({ ...draft, defaultNarratorVoice: name })}
+        />
+        <VoiceSelect
+          label="Default host"
+          value={draft.defaultHostVoice}
+          voices={voices}
+          onChange={(name) => setDraft({ ...draft, defaultHostVoice: name })}
+        />
+        <label className="flex items-center gap-2 text-xs text-slate-400">
+          Default ambience {Math.round(draft.defaultAmbienceVolume * 100)}%
+          <input
+            type="range"
+            min={0}
+            max={0.3}
+            step={0.01}
+            value={draft.defaultAmbienceVolume}
+            onChange={(e) =>
+              setDraft({ ...draft, defaultAmbienceVolume: Number(e.target.value) })
+            }
+          />
+          <span className="text-slate-500">(new books)</span>
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-300">
+            Pronunciation list
+          </span>
+          <textarea
+            className="w-full rounded-md bg-slate-800 px-2 py-1.5 font-mono text-sm"
+            rows={4}
+            value={pronText}
+            onChange={(e) => setPronText(e.target.value)}
+            placeholder={"Marta = Mar-tah\nZebulon = Zeb-yoo-lon"}
+          />
+          <span className="mt-0.5 block text-[11px] text-slate-500">
+            One pair per line: find = say. Applied to every render (all books).
           </span>
         </label>
         <div className="flex justify-end gap-2 pt-2">

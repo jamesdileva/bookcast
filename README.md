@@ -9,11 +9,11 @@
 
 ## Status
 
-🚧 **Sprint 4 done** (PDF import via position-aware `lopdf` extractor —
-pending human listenable check). Sprint 3: Tauri app (bookshelf, editable
-preview, JIT queue, player). Run with `corepack pnpm tauri dev` (Kokoro
-model dir auto-detects in dev checkouts; see Settings). Not yet packaged
-as an installer (Sprint 7).
+🚧 **Sprint 5 done** (whole-book export with `001 - Title.mp3` naming,
+generated episode covers, completed settings incl. pronunciation list —
+pending human phone check). Run `src-tauri\target\release\bookcast-app.exe`
+or `corepack pnpm tauri dev` (Kokoro model auto-detects; see Settings).
+Installer remains Sprint 7.
 
 ## How it works (planned)
 

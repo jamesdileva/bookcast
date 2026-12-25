@@ -274,6 +274,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     let mut cover: Option<PathBuf> = None;
     let mut ffmpeg = "ffmpeg".to_string();
     let mut out: Option<PathBuf> = None;
+    let mut generate_cover = false;
     let mut pronunciation: Vec<(String, String)> = Vec::new();
 
     let mut i = 0;
@@ -339,6 +340,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "--ambience-volume needs a number".to_string())?;
             }
             "--cover" => cover = Some(PathBuf::from(take_value(args, &mut i, "--cover")?)),
+            "--generate-cover" => generate_cover = true,
             "--ffmpeg" => ffmpeg = take_value(args, &mut i, "--ffmpeg")?,
             "--pronounce" => {
                 let pair = take_value(args, &mut i, "--pronounce")?;
@@ -412,6 +414,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     render_opts.ambience = ambience;
     render_opts.ambience_volume = ambience_volume;
     render_opts.cover = cover;
+    render_opts.generate_cover = generate_cover;
     render_opts.ffmpeg = ffmpeg;
     render_opts.pronunciation = pronunciation;
 
