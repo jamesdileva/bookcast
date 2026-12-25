@@ -328,14 +328,14 @@ async fn list_books(state: State<'_, AppState>) -> CmdResult<Vec<BookSummary>> {
 #[tauri::command]
 async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<ImportResult> {
     let path = PathBuf::from(&path);
-    if path
+    let ext_lower = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("epub"))
-        != Some(true)
-    {
-        return Err("only .epub import is supported in Sprint 3 (PDF arrives in Sprint 4)".into());
+        .map(|e| e.to_ascii_lowercase());
+    if ext_lower.as_deref() != Some("epub") && ext_lower.as_deref() != Some("pdf") {
+        return Err("only .epub and .pdf import are supported".into());
     }
+    let is_pdf = ext_lower.as_deref() == Some("pdf");
     let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let file_hash: String = Sha256::digest(&bytes)
         .iter()
@@ -347,7 +347,11 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
             return Ok(ImportResult::Duplicate { book_id: existing });
         }
     }
-    let (book, _report) = parse_epub_bytes(&bytes).map_err(serr)?;
+    let (book, _report) = if is_pdf {
+        bookcast_core::pdf::parse_pdf_bytes(&bytes).map_err(serr)?
+    } else {
+        parse_epub_bytes(&bytes).map_err(serr)?
+    };
     let book_id = book.book_id.clone();
     let minutes = default_target_minutes(&state);
     let opts = SliceOptions {

@@ -8,6 +8,7 @@
 pub mod db;
 pub mod epub;
 pub mod model;
+pub mod pdf;
 pub mod sanitize;
 pub mod slicer;
 

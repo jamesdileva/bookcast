@@ -5,6 +5,46 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-23 — Sprint 4 done (pending [HUMAN] PDF listenable check): PDF → CanonicalBook
+
+**Goal:** architecture §9 Sprint 4 — PDF columns/headers/hyphenation/
+bookmarks/scanned/equations. Plan/results: [`docs/sprints/04-pdf.md`](docs/sprints/04-pdf.md).
+
+**Decisions (with why)**
+
+- **Engine = `lopdf` 0.48 (pure Rust), not pdfium-render.** §2's recommendation
+  needs native pdfium + bindgen/libclang at build time (fragile in CI,
+  bundled DLL anyway). A position-aware extractor over lopdf content
+  streams (Tm/Td/Tj/TJ interpretation) delivers the same §4.1 heuristics
+  with zero native deps; the `CanonicalBook` interface is the swap point if
+  the human PDF check fails on quality. Fonts: simple (WinAnsi +
+  Differences) and Type0/CID via ToUnicode CMaps (codespace-aware).
+- **Three real-book bugs found and fixed same-sprint** (details in sprint
+  doc): ToUnicode bfrange *array* form (Kahneman cipher text), Tm-carried
+  font scale (Knight line-per-paragraph), classifier back-matter state
+  machine ("About the Author" front page flipped a textbook to all-back).
+  The classifier fix is shared EPUB+PDF.
+- CLI `parse`/`plan`/`render` and app import accept `.pdf` end-to-end
+  (dialog filter updated); encrypted PDFs produce a clear unsupported
+  error (Trap 10 — no DRM circumvention attempted).
+
+**Verification:** root fmt/clippy/test ✓ (35+4 pdf-inclusive tests) ·
+src-tauri fmt/clippy/test ✓ · `pnpm typecheck`/`build` ✓. Real local PDFs
+(aggregate stats in sprint doc): 4/4 parse to sane books (novel 47k words
+clean; Kahneman 100k words 15 sections post-CMap-fix; Knight 1375pp →
+front13/body13/back1, 41k blocks post-scale-fix). No book text committed.
+
+**[HUMAN] open:** import one novel PDF + the textbook in-app; preview sane?
+Render ep 1 of each: columns in order, headers gone, equations omitted not
+read aloud? (Sprint 3 items — cut review, earbuds, mid-render quit — still
+open underneath.)
+
+**Next:** Sprint 5 — whole-book export naming/folder, episode covers,
+settings page (voices/pronunciation/ambience defaults), Generate Whole Book
+polish. Human's PDF-heavy library now fully importable.
+
+---
+
 ## 2026-12-23 — Fix: Kokoro model dir auto-detection (user report)
 
 **Report:** Generate Whole Book failed with "No Kokoro model configured" and

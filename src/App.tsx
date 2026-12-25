@@ -129,7 +129,7 @@ export default function App() {
     try {
       const picked = await open({
         multiple: false,
-        filters: [{ name: "EPUB book", extensions: ["epub"] }],
+        filters: [{ name: "Book (EPUB/PDF)", extensions: ["epub", "pdf"] }],
       });
       if (!picked || Array.isArray(picked)) return;
       setBusy(true);
@@ -300,7 +300,7 @@ export default function App() {
             onClick={() => void importBook()}
             className="mx-3 mb-3 rounded-lg bg-amber-500 px-3 py-2 text-sm font-medium text-slate-950 hover:bg-amber-400 disabled:opacity-50"
           >
-            {busy ? "Working…" : "+ Import EPUB"}
+            {busy ? "Working…" : "+ Import EPUB / PDF"}
           </button>
           <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 pb-3">
             {books.length === 0 && (

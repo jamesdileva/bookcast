@@ -9,11 +9,11 @@
 
 ## Status
 
-🚧 **Sprint 3 done** (Tauri app: bookshelf, import + editable episode
-preview, generation queue, player with resume/speed/sleep — pending human
-in-app review). Run it with `corepack pnpm tauri dev` (set the Kokoro model
-dir in Settings or `BOOKCAST_MODEL_DIR`). Not yet packaged as an installer
-(Sprint 7).
+🚧 **Sprint 4 done** (PDF import via position-aware `lopdf` extractor —
+pending human listenable check). Sprint 3: Tauri app (bookshelf, editable
+preview, JIT queue, player). Run with `corepack pnpm tauri dev` (Kokoro
+model dir auto-detects in dev checkouts; see Settings). Not yet packaged
+as an installer (Sprint 7).
 
 ## How it works (planned)
 

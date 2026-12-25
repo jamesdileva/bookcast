@@ -164,6 +164,22 @@ impl EpisodePlan {
     }
 }
 
+/// Stable uuid-shaped book id derived from file content (same file → same id;
+/// doubles as the §5 `file_hash` source). Shared by EPUB/PDF parsers.
+pub fn book_id_from_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
 /// Estimated words for a custom minutes slider value (§4.2: `T = minutes × 155`).
 pub fn target_words_for_minutes(minutes: f64) -> usize {
     (minutes * WORDS_PER_MIN).round().max(1.0) as usize

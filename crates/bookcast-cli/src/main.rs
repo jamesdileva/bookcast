@@ -12,6 +12,7 @@
 
 use bookcast_core::epub::{parse_epub_path, ParseReport};
 use bookcast_core::model::{target_words_for_minutes, CanonicalBook, SectionKind};
+use bookcast_core::pdf::parse_pdf_path;
 use bookcast_core::slicer::{
     plan_book, SliceMode, SliceOptions, PRESET_LONG_WORDS, PRESET_SHORT_WORDS,
     PRESET_STANDARD_WORDS,
@@ -94,8 +95,16 @@ fn cmd_parse(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let input = input.ok_or_else(|| format!("parse needs an .epub file\n{USAGE}"))?;
-    let (book, report) = parse_epub_path(&input).map_err(|e| e.to_string())?;
+    let input = input.ok_or_else(|| format!("parse needs an .epub or .pdf file\n{USAGE}"))?;
+    let is_pdf = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let (book, report) = if is_pdf {
+        parse_pdf_path(&input).map_err(|e| e.to_string())?
+    } else {
+        parse_epub_path(&input).map_err(|e| e.to_string())?
+    };
     print_parse_summary(&book, &report);
     let json = serde_json::to_string_pretty(&book).map_err(|e| e.to_string())?;
     match out {
@@ -143,8 +152,12 @@ fn load_book(path: &Path) -> Result<CanonicalBook, String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "epub" => {
-            let (book, report) = parse_epub_path(path).map_err(|e| e.to_string())?;
+        "epub" | "pdf" => {
+            let (book, report) = if ext == "epub" {
+                parse_epub_path(path).map_err(|e| e.to_string())?
+            } else {
+                parse_pdf_path(path).map_err(|e| e.to_string())?
+            };
             print_parse_summary(&book, &report);
             Ok(book)
         }
@@ -154,7 +167,7 @@ fn load_book(path: &Path) -> Result<CanonicalBook, String> {
             serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
         }
         _ => Err(format!(
-            "unsupported input '{}' (expected .epub or .json)",
+            "unsupported input '{}' (expected .epub, .pdf, or .json)",
             path.display()
         )),
     }

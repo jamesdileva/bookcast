@@ -65,7 +65,7 @@ pub struct ParseReport {
     pub dropped_footnotes: usize,
 }
 
-fn warn(report: &mut ParseReport, msg: impl Into<String>) {
+pub(crate) fn warn(report: &mut ParseReport, msg: impl Into<String>) {
     report.warnings.push(msg.into());
 }
 
@@ -747,7 +747,7 @@ fn heading_is_front_matter(heading: &str) -> bool {
     .any(|k| h.starts_with(k))
 }
 
-fn heading_is_chapter(heading: &str) -> bool {
+pub(crate) fn heading_is_chapter(heading: &str) -> bool {
     let h = heading.trim().to_ascii_lowercase();
     for kw in ["chapter", "part", "book"] {
         if let Some(rest) = h.strip_prefix(kw) {
@@ -771,51 +771,42 @@ fn heading_is_chapter(heading: &str) -> bool {
     false
 }
 
-fn classify_kinds(sections: &mut [Section]) {
+pub(crate) fn classify_kinds(sections: &mut [Section]) {
     if sections.is_empty() {
         return;
     }
-    // Back matter: from the first index/bibliography-style heading onward.
+    // Body start: first chapter-pattern heading if any; else the first
+    // section that is neither front-matter-keyword nor headingless.
+    let chapter_idxs: Vec<usize> = sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| heading_is_chapter(&s.heading))
+        .map(|(i, _)| i)
+        .collect();
+    let body_start = chapter_idxs.first().copied().unwrap_or_else(|| {
+        sections
+            .iter()
+            .position(|s| !heading_is_front_matter(&s.heading) && !s.heading.is_empty())
+            .unwrap_or(0)
+    });
+    // Back matter: first index/bibliography-style heading AFTER body start
+    // with no chapter-pattern heading following it. (A back-keyword in front
+    // matter — e.g. an "About the Author" page before Chapter 1 — must not
+    // flip the whole book to back matter; textbook PDFs do this.)
+    let last_chapter = chapter_idxs.last().copied();
     let mut back_start: Option<usize> = None;
-    for (i, s) in sections.iter().enumerate() {
-        if i > 0 && heading_starts_back(&s.heading) {
+    for (i, s) in sections.iter().enumerate().skip(body_start + 1) {
+        if heading_starts_back(&s.heading) && last_chapter.is_none_or(|lc| i > lc) {
             back_start = Some(i);
             break;
         }
     }
-    // Body start: first chapter-pattern heading if any, else the first
-    // section that is neither front-matter-keyword nor headingless-at-front.
-    let chapter_start = sections.iter().position(|s| heading_is_chapter(&s.heading));
-    let body_start = match chapter_start {
-        Some(idx) => idx,
-        None => sections
-            .iter()
-            .position(|s| !heading_is_front_matter(&s.heading) && !s.heading.is_empty())
-            .unwrap_or(0),
-    };
     for (i, s) in sections.iter_mut().enumerate() {
         s.kind = match back_start {
             Some(b) if i >= b => SectionKind::Back,
             _ if i < body_start => SectionKind::Front,
-            _ if i == 0 && body_start > 0 => SectionKind::Front,
             _ => SectionKind::Body,
         };
-    }
-    // Ensure at least the body_start section is Body when back_start is later.
-    if let (Some(b), Some(_)) = (back_start, chapter_start) {
-        if body_start >= b {
-            // degenerate: chapter pattern only inside back matter (e.g. an
-            // index entry) — trust the keyword scan instead.
-            for (i, s) in sections.iter_mut().enumerate() {
-                s.kind = if i >= b {
-                    SectionKind::Back
-                } else if heading_is_front_matter(&s.heading) {
-                    SectionKind::Front
-                } else {
-                    SectionKind::Body
-                };
-            }
-        }
     }
 }
 
