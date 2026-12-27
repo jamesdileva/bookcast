@@ -71,4 +71,11 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 # Frontend:
 corepack pnpm typecheck && corepack pnpm build
+# Standalone desktop exe (embed frontend; without the feature Tauri loads
+# devUrl http://localhost:1420 and shows "localhost refused to connect"):
+cargo build --release --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
 ```
+
+Lesson (2026-12-26): plain `cargo build` of `src-tauri` is only good for
+clippy/tests — `tauri/custom-protocol` is what embeds `dist/` for a runnable
+exe (or use `corepack pnpm tauri build`).

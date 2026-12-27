@@ -5,6 +5,23 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-26 — Fix: standalone exe showed "localhost refused to connect"
+
+**Report:** launching `src-tauri/target/release/bookcast-app.exe` opened a
+webview stuck on `http://localhost:1420`.
+
+**Cause:** the exe had been built with plain `cargo build`, which does not
+enable Tauri's `custom-protocol` feature; without it the app loads
+`build.devUrl` (the Vite dev server) instead of embedded `dist/` assets.
+
+**Fix:** rebuild debug + release with
+`--features tauri/custom-protocol` (verified the exe now embeds the built
+`assets/index-*.js`; release launched and stayed alive). AGENTS.md verify
+commands now record the correct build command so future "rebuild exes"
+steps don't regress. `vite build` output must exist first (`pnpm build`).
+
+---
+
 ## 2026-12-26 — Sprint 6 done (pending [HUMAN] recap/mood/title/cut quality): Ollama (optional)
 
 **Goal:** architecture §9 Sprint 6 — mood, titles, recaps, cut-point assist.
