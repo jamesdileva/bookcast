@@ -1,8 +1,8 @@
 //! SQLite persistence (architecture §5, Sprint 3a — the dedicated schema task).
 //!
-//! Schema evolves only here, behind `user_version` migrations. This sprint
-//! creates v1 exactly as §5 specifies, with defaults updated to the Sprint 0
-//! human voice picks (narrator `af_bella`, host `am_adam`).
+//! Schema evolves only here, behind `user_version` migrations. v1 is §5 as
+//! written (defaults from the Sprint 0 human voice picks: narrator
+//! `af_bella`, host `am_adam`); v2 adds `books.recaps_enabled` (Sprint 6).
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 ";
 
+const SCHEMA_V2: &str = "ALTER TABLE books ADD COLUMN recaps_enabled INTEGER NOT NULL DEFAULT 1;";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BookRow {
@@ -71,6 +73,7 @@ pub struct BookRow {
     pub file_hash: Option<String>,
     pub target_minutes: Option<f64>,
     pub plan_confirmed: bool,
+    pub recaps_enabled: bool,
     pub created_at: i64,
 }
 
@@ -135,7 +138,7 @@ fn episode_id(book_id: &str, number: i32, start: i32, end: i32) -> String {
 
 const BOOK_COLS: &str = "id, title, author, source_path, cover_path, mood_preset, \
     narrator_voice, host_voice, ambience_volume, file_hash, target_minutes, \
-    plan_confirmed, created_at";
+    plan_confirmed, created_at, recaps_enabled";
 const EP_COLS: &str = "id, book_id, episode_number, title, chapter_index, start_block, \
     end_block, recap_text, raw_text, word_count, duration_seconds, audio_path, status, \
     playback_position_sec, playback_block, is_completed, render_hash, error_message";
@@ -155,6 +158,7 @@ fn row_book(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookRow> {
         target_minutes: r.get(10)?,
         plan_confirmed: r.get::<_, i64>(11)? != 0,
         created_at: r.get(12)?,
+        recaps_enabled: r.get::<_, i64>(13)? != 0,
     })
 }
 
@@ -205,6 +209,10 @@ impl Db {
             conn.execute_batch(SCHEMA_V1)?;
             conn.pragma_update(None, "user_version", "1")?;
         }
+        if version < 2 {
+            conn.execute_batch(SCHEMA_V2)?;
+            conn.pragma_update(None, "user_version", "2")?;
+        }
         Ok(Db { conn })
     }
 
@@ -217,11 +225,12 @@ impl Db {
             }
         }
         self.conn.execute(
-            &format!("INSERT OR REPLACE INTO books ({BOOK_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"),
+            &format!("INSERT OR REPLACE INTO books ({BOOK_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),
             params![
                 b.id, b.title, b.author, b.source_path, b.cover_path, b.mood_preset,
                 b.narrator_voice, b.host_voice, b.ambience_volume, b.file_hash,
-                b.target_minutes, b.plan_confirmed as i64, b.created_at
+                b.target_minutes, b.plan_confirmed as i64, b.created_at,
+                b.recaps_enabled as i64
             ],
         )?;
         Ok(InsertBookOutcome::Inserted)
@@ -288,6 +297,36 @@ impl Db {
         self.conn.execute(
             "UPDATE books SET title=?2, author=?3, mood_preset=?4 WHERE id=?1",
             params![book_id, title, author, mood_preset],
+        )?;
+        Ok(())
+    }
+
+    /// Per-book options edited from the UI: `None` leaves a field alone.
+    pub fn update_book_options(
+        &self,
+        book_id: &str,
+        mood: Option<&str>,
+        recaps_enabled: Option<bool>,
+    ) -> Result<()> {
+        if let Some(m) = mood {
+            self.conn.execute(
+                "UPDATE books SET mood_preset=?2 WHERE id=?1",
+                params![book_id, m],
+            )?;
+        }
+        if let Some(r) = recaps_enabled {
+            self.conn.execute(
+                "UPDATE books SET recaps_enabled=?2 WHERE id=?1",
+                params![book_id, r as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_book_mood(&self, book_id: &str, mood: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE books SET mood_preset=?2 WHERE id=?1",
+            params![book_id, mood],
         )?;
         Ok(())
     }
@@ -433,6 +472,22 @@ impl Db {
             .optional()
     }
 
+    pub fn set_episode_title(&self, id: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE episodes SET title=?2 WHERE id=?1",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_episode_recap(&self, id: &str, recap: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE episodes SET recap_text=?2 WHERE id=?1",
+            params![id, recap],
+        )?;
+        Ok(())
+    }
+
     pub fn set_episode_status(&self, id: &str, status: &str, error: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE episodes SET status=?2, error_message=?3 WHERE id=?1",
@@ -549,6 +604,7 @@ mod tests {
             file_hash: Some(format!("hash-{id}")),
             target_minutes: Some(9.0),
             plan_confirmed: false,
+            recaps_enabled: true,
             created_at: 1_700_000_000,
         }
     }
@@ -680,6 +736,56 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn v1_database_migrates_to_v2_with_recaps_on() {
+        let path = std::env::temp_dir().join(format!(
+            "bookcast-db-v1-migration-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", "1").unwrap();
+            conn.execute(
+                "INSERT INTO books (id,title,source_path,created_at) VALUES (?1,?2,?3,?4)",
+                params!["legacy", "Legacy", "old.pdf", 123_i64],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let b = db.get_book("legacy").unwrap().unwrap();
+        assert!(b.recaps_enabled);
+        assert_eq!(b.title, "Legacy");
+        db.update_book_options("legacy", None, Some(false)).unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert!(!db.get_book("legacy").unwrap().unwrap().recaps_enabled);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn book_options_and_episode_text_helpers() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_book(&book("b1")).unwrap();
+        db.confirm_plan("b1", &[ep(1, 0, 9)]).unwrap();
+        let id = db.list_episodes("b1").unwrap()[0].id.clone();
+        db.update_book_options("b1", Some("horror_dark"), Some(false))
+            .unwrap();
+        db.set_book_mood("b1", "adventure_pulse").unwrap();
+        let b = db.get_book("b1").unwrap().unwrap();
+        assert_eq!(b.mood_preset, "adventure_pulse");
+        assert!(!b.recaps_enabled);
+        db.set_episode_title(&id, "Short Title").unwrap();
+        db.set_episode_recap(&id, Some("Last time, things happened."))
+            .unwrap();
+        let e = db.get_episode(&id).unwrap().unwrap();
+        assert_eq!(e.title, "Short Title");
+        assert_eq!(e.recap_text.as_deref(), Some("Last time, things happened."));
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod queue;
 use bookcast_core::db::{BookRow, Db, EpisodeRow, InsertBookOutcome, NewEpisode};
 use bookcast_core::epub::parse_epub_bytes;
 use bookcast_core::model::{target_words_for_minutes, CanonicalBook, EpisodePlan, EpisodePlanItem};
+use bookcast_core::ollama;
 use bookcast_core::sanitize::split_sentences;
 use bookcast_core::slicer::{
     self, merge_episodes, move_cut, plan_book, rename_episode, set_excluded, split_episode,
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
 pub struct AppState {
@@ -108,6 +109,27 @@ pub struct SettingsDto {
     pub default_host_voice: String,
     pub default_ambience_volume: f64,
     pub pronunciation_pairs: Vec<queue::PronunciationPair>,
+    pub ollama_enabled: bool,
+    pub ollama_url: String,
+    pub ollama_model: String,
+    pub auto_recaps: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaStatusDto {
+    pub connected: bool,
+    pub models: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistReport {
+    pub preview: PreviewDto,
+    pub changed: bool,
+    pub checked: usize,
+    pub note: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -216,6 +238,49 @@ fn preview_dto(book: &CanonicalBook, plan: &EpisodePlan, confirmed: bool) -> Pre
             })
             .collect(),
     }
+}
+
+/// Keyword mood guess from the title/author/opening: the immediate value on
+/// import (so covers already match) and the fallback when Ollama is offline.
+fn heuristic_mood(book: &CanonicalBook) -> String {
+    ollama::mood_heuristic(
+        &book.title,
+        book.author.as_deref(),
+        &ollama::book_sample_text(book, 1200),
+    )
+}
+
+/// Background, non-blocking mood classification via Ollama (§4.5). Only
+/// replaces the keyword guess if the user hasn't picked a mood meanwhile.
+fn spawn_mood_detection(
+    app: AppHandle,
+    shared: queue::Shared,
+    book_id: String,
+    book: CanonicalBook,
+    heuristic: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(cfg) = queue::resolve_ollama(&shared) else {
+            return;
+        };
+        let mood = tokio::task::spawn_blocking(move || ollama::detect_mood(&cfg, &book))
+            .await
+            .ok()
+            .flatten();
+        let Some(mood) = mood else { return };
+        if mood == heuristic {
+            return;
+        }
+        let changed = {
+            let db = shared.db.lock().unwrap();
+            let current = db.get_book(&book_id).ok().flatten().map(|b| b.mood_preset);
+            current.as_deref() == Some(heuristic.as_str())
+                && db.set_book_mood(&book_id, &mood).is_ok()
+        };
+        if changed {
+            let _ = app.emit("book://updated", book_id);
+        }
+    });
 }
 
 fn save_draft(state: &AppState, book_id: &str, draft: &Draft) -> CmdResult<()> {
@@ -343,7 +408,11 @@ async fn list_books(state: State<'_, AppState>) -> CmdResult<Vec<BookSummary>> {
 }
 
 #[tauri::command]
-async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<ImportResult> {
+async fn import_book(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<ImportResult> {
     let path = PathBuf::from(&path);
     let ext_lower = path
         .extension()
@@ -364,11 +433,13 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
             return Ok(ImportResult::Duplicate { book_id: existing });
         }
     }
-    let (book, _report) = if is_pdf {
+    let (mut book, _report) = if is_pdf {
         bookcast_core::pdf::parse_pdf_bytes(&bytes).map_err(serr)?
     } else {
         parse_epub_bytes(&bytes).map_err(serr)?
     };
+    let heuristic = heuristic_mood(&book);
+    book.detected_mood = heuristic.clone();
     let book_id = book.book_id.clone();
     let minutes = default_target_minutes(&state);
     let opts = SliceOptions {
@@ -424,6 +495,7 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
         file_hash: Some(file_hash),
         target_minutes: Some(minutes),
         plan_confirmed: false,
+        recaps_enabled: true,
         created_at: now_unix(),
     };
     {
@@ -445,6 +517,13 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
         .lock()
         .unwrap()
         .insert(book_id.clone(), book.clone());
+    spawn_mood_detection(
+        app,
+        state.shared.clone(),
+        book_id.clone(),
+        book.clone(),
+        heuristic,
+    );
     Ok(ImportResult::Preview {
         preview: preview_dto(&book, &plan, false),
     })
@@ -454,7 +533,11 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
 /// Keeps id, voices and audio settings; replaces the parsed book, draft and
 /// any episodes (old block ranges/audio are invalid after re-parsing).
 #[tauri::command]
-async fn reparse_book(state: State<'_, AppState>, book_id: String) -> CmdResult<PreviewDto> {
+async fn reparse_book(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    book_id: String,
+) -> CmdResult<PreviewDto> {
     let row = {
         let db = db_lock(&state);
         db.get_book(&book_id)
@@ -489,11 +572,13 @@ async fn reparse_book(state: State<'_, AppState>, book_id: String) -> CmdResult<
     if row.file_hash.as_deref().is_some_and(|h| h != hash) {
         return Err("stored source file no longer matches this book".into());
     }
-    let (book, _report) = if ext == "pdf" {
+    let (mut book, _report) = if ext == "pdf" {
         bookcast_core::pdf::parse_pdf_bytes(&bytes).map_err(serr)?
     } else {
         parse_epub_bytes(&bytes).map_err(serr)?
     };
+    let heuristic = heuristic_mood(&book);
+    book.detected_mood = heuristic.clone();
     let opts = SliceOptions {
         mode: match row.target_minutes {
             Some(m) => SliceMode::Preset {
@@ -508,13 +593,8 @@ async fn reparse_book(state: State<'_, AppState>, book_id: String) -> CmdResult<
     let old_audio = {
         let db = db_lock(&state);
         let paths = db.replace_plan_after_reparse(&book_id).map_err(serr)?;
-        db.refresh_book_metadata(
-            &book_id,
-            &book.title,
-            book.author.as_deref(),
-            &book.detected_mood,
-        )
-        .map_err(serr)?;
+        db.refresh_book_metadata(&book_id, &book.title, book.author.as_deref(), &heuristic)
+            .map_err(serr)?;
         paths
     };
     for p in old_audio {
@@ -533,7 +613,8 @@ async fn reparse_book(state: State<'_, AppState>, book_id: String) -> CmdResult<
         .book_cache
         .lock()
         .unwrap()
-        .insert(book_id, book.clone());
+        .insert(book_id.clone(), book.clone());
+    spawn_mood_detection(app, state.shared.clone(), book_id, book.clone(), heuristic);
     Ok(preview_dto(&book, &plan, false))
 }
 
@@ -776,6 +857,7 @@ async fn get_settings(state: State<'_, AppState>) -> CmdResult<SettingsDto> {
     let db = db_lock(&state);
     let get = |k: &str| db.get_setting(k).ok().flatten();
     let resolution = queue::resolve_model_dir(&db);
+    let (ollama_enabled, ollama_url, ollama_model, auto_recaps) = queue::ollama_settings(&db);
     Ok(SettingsDto {
         model_dir: resolution.path.map(|p| p.to_string_lossy().into_owned()),
         model_dir_source: resolution.source.map(|s| s.as_str().to_string()),
@@ -795,6 +877,10 @@ async fn get_settings(state: State<'_, AppState>) -> CmdResult<SettingsDto> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.12),
         pronunciation_pairs: queue::pronunciation_pairs_setting(&db),
+        ollama_enabled,
+        ollama_url,
+        ollama_model,
+        auto_recaps,
     })
 }
 
@@ -808,6 +894,10 @@ const ALLOWED_SETTINGS: &[&str] = &[
     "default_host_voice",
     "default_ambience_volume",
     "pronunciation_pairs",
+    "ollama_enabled",
+    "ollama_url",
+    "ollama_model",
+    "auto_recaps",
 ];
 
 #[tauri::command]
@@ -820,8 +910,158 @@ async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> 
     {
         return Err(format!("unknown voice '{value}'"));
     }
+    let value = match key.as_str() {
+        "ollama_url" => {
+            let trimmed = value.trim().to_string();
+            ollama::validate_base_url(&trimmed)?;
+            trimmed
+        }
+        "ollama_enabled" | "auto_recaps" => {
+            if value != "0" && value != "1" {
+                return Err(format!("'{key}' must be \"0\" or \"1\""));
+            }
+            value
+        }
+        _ => value,
+    };
     let db = db_lock(&state);
     db.set_setting(&key, &value).map_err(serr)
+}
+
+#[tauri::command]
+async fn ollama_models(
+    state: State<'_, AppState>,
+    url: Option<String>,
+) -> CmdResult<OllamaStatusDto> {
+    let base = match url {
+        Some(u) => u.trim().to_string(),
+        None => {
+            let db = db_lock(&state);
+            queue::ollama_settings(&db).1
+        }
+    };
+    if let Err(e) = ollama::validate_base_url(&base) {
+        return Ok(OllamaStatusDto {
+            connected: false,
+            models: Vec::new(),
+            error: Some(e),
+        });
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        ollama::list_models(&base, std::time::Duration::from_millis(1500))
+    })
+    .await
+    .map_err(serr)?;
+    Ok(match res {
+        Ok(models) => OllamaStatusDto {
+            connected: true,
+            models,
+            error: None,
+        },
+        Err(e) => OllamaStatusDto {
+            connected: false,
+            models: Vec::new(),
+            error: Some(e),
+        },
+    })
+}
+
+/// Optional Ollama cut-point assist (§4.2): offer the model nearby candidate
+/// breaks for each episode and let it pick the most natural; it can only
+/// choose positions already in `cut_options`. Never fails on an offline or
+/// confused model — returns the unchanged (or best-effort) preview + a note.
+#[tauri::command]
+async fn assist_cuts(state: State<'_, AppState>, book_id: String) -> CmdResult<AssistReport> {
+    let mut draft = load_draft(&state, &book_id)?;
+    let confirmed = {
+        let db = db_lock(&state);
+        db.get_book(&book_id)
+            .map_err(serr)?
+            .map(|b| b.plan_confirmed)
+            .unwrap_or(false)
+    };
+    let cfg = match queue::resolve_ollama(&state.shared) {
+        Ok(c) => c,
+        Err(note) => {
+            return Ok(AssistReport {
+                preview: preview_dto(&draft.book, &draft.plan, confirmed),
+                changed: false,
+                checked: 0,
+                note,
+            })
+        }
+    };
+    let mut changed = false;
+    let mut checked = 0usize;
+    for idx in 0..draft.plan.episodes.len().saturating_sub(1) {
+        let candidates = slicer::cut_options(&draft.book, &draft.plan, idx);
+        if candidates.len() < 2 {
+            continue;
+        }
+        let cur = draft.plan.episodes[idx].end_block;
+        if !candidates.iter().any(|c| c.end_block != cur) {
+            continue;
+        }
+        let current_idx = candidates.iter().position(|c| c.end_block == cur);
+        checked += 1;
+        let cfg2 = cfg.clone();
+        let cand2 = candidates.clone();
+        let picked = tokio::task::spawn_blocking(move || ollama::choose_cut(&cfg2, &cand2))
+            .await
+            .map_err(serr)?;
+        if let Some(choice) = picked {
+            if Some(choice) != current_idx
+                && move_cut(
+                    &mut draft.plan,
+                    &draft.book,
+                    idx,
+                    candidates[choice].end_block,
+                )
+                .is_ok()
+            {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        slicer::renumber_preview(&mut draft.plan);
+        save_draft(&state, &book_id, &draft)?;
+    }
+    let note = if checked == 0 {
+        "No movable cuts in this plan (assist needs fixed-length episodes with nearby valid breaks)."
+            .to_string()
+    } else if changed {
+        format!("Ollama reviewed {checked} cut(s) and moved to the most natural nearby breaks.")
+    } else {
+        format!("Ollama reviewed {checked} cut(s) and kept the current breaks.")
+    };
+    Ok(AssistReport {
+        preview: preview_dto(&draft.book, &draft.plan, confirmed),
+        changed,
+        checked,
+        note,
+    })
+}
+
+/// Per-book mood + recap toggle (Sprint 6).
+#[tauri::command]
+async fn update_book_options(
+    state: State<'_, AppState>,
+    book_id: String,
+    mood: Option<String>,
+    recaps_enabled: Option<bool>,
+) -> CmdResult<BookRow> {
+    if let Some(m) = &mood {
+        if !ollama::MOODS.contains(&m.as_str()) {
+            return Err(format!("unknown mood '{m}'"));
+        }
+    }
+    let db = db_lock(&state);
+    db.update_book_options(&book_id, mood.as_deref(), recaps_enabled)
+        .map_err(serr)?;
+    db.get_book(&book_id)
+        .map_err(serr)?
+        .ok_or_else(|| "book not found".into())
 }
 
 /// Copy every ready episode MP3 into `out_dir` as `001 - Title.mp3` (Trap 14).
@@ -952,6 +1192,9 @@ pub fn run() {
             set_book_voices,
             voices,
             export_book,
+            ollama_models,
+            assist_cuts,
+            update_book_options,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LoreCast");

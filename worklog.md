@@ -5,6 +5,54 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-26 — Sprint 6 done (pending [HUMAN] recap/mood/title/cut quality): Ollama (optional)
+
+**Goal:** architecture §9 Sprint 6 — mood, titles, recaps, cut-point assist.
+Plan/results: [`docs/sprints/06-ollama.md`](docs/sprints/06-ollama.md).
+
+**Decisions (with why)**
+
+- **No new dependencies for Ollama:** tiny HTTP/1.1 client over
+  `std::net::TcpStream`, localhost-only, with timeouts/body cap/chunked —
+  keeps the binary dependency-free and satisfies the no-network-except-local
+  rule by construction; mock TCP server makes every failure path unit-tested.
+- **Mood = heuristic at import, Ollama refines in background:** covers already
+  look right offline; background result only replaces the heuristic value if
+  the user hasn't picked a mood meanwhile; manual mood selector always wins.
+- **Titles generated once per episode (first render, `render_hash` None):**
+  avoids re-calling the model on every stale re-render (voice/ambience change);
+  stored in `episodes.title`, which also feeds filename/export/cover. Title
+  changes do not enter `render_hash` (hash contract unchanged).
+- **Recaps generated only when `recap_text` is NULL** from the previous
+  episode's stored `raw_text` (Trap 13); host says `Title. Previously on
+  {book}. {recap}` or just `Title.`. Turning recaps off (per-book or global)
+  clears the stored recap so audio re-renders without it and the hash stays
+  consistent; enabling regenerates when online.
+- **Cut assist only chooses among pre-validated candidates** (`cut_options`:
+  nearest valid left/right break + current, both episodes within 0.65–1.35×
+  target); it can never invent a cut. `move_cut` fixed to allow rightward
+  cuts (`< next.end_block`) and to set next `chapter_index` correctly.
+- **Schema v2** (`books.recaps_enabled`, default 1) migrated behind
+  `user_version`; update helpers + migration test from a real v1 file.
+
+**Verification:** root fmt/clippy/test ✓ (65 core incl. 18 mock-server Ollama
+tests, 10 tts, 1 cli) · src-tauri fmt/clippy/test ✓ (6) · `pnpm typecheck`/
+`build` ✓. Real Ollama e2e (`ollama serve`, `qwen2.5:7b-instruct`, probe
+removed afterwards): 21 models listed; mood valid preset; title
+"Hospital Fever Spread"; recap valid 2-sentence summary; cut choice 0.
+Server stopped after the check. Exes rebuilt (debug+release).
+
+**[HUMAN] open:** with Ollama running, render a confirmed book → are recaps
+accurate (no invented events) and natural in `am_adam`'s voice? Are
+Ollama moods/titles an improvement, and do cut-assist moves look sensible?
+(Older [HUMAN] checks still open underneath.)
+
+**Next:** Sprint 7 — release prep: licence screen/THIRD_PARTY (espeak-ng GPL
+review), packaging (model/ffmpeg bundling, no pdfium needed — pure Rust),
+final checks.
+
+---
+
 ## 2026-12-25 — Fix: re-import duplicate bug + re-parse for existing books
 
 **Report:** previously imported Hot Zone still garbled (parsed text is

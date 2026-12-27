@@ -65,6 +65,8 @@ pub struct RenderOptions {
     pub work_dir: PathBuf,
     pub pronunciation: Vec<(String, String)>,
     pub strip_citations: bool,
+    /// Spoken "Previously on..." recap prepended after the title (Sprint 6).
+    pub recap: Option<String>,
 }
 
 impl RenderOptions {
@@ -81,7 +83,30 @@ impl RenderOptions {
             work_dir: work_dir.into(),
             pronunciation: Vec::new(),
             strip_citations: true,
+            recap: None,
         }
+    }
+}
+
+/// Spoken host intro: episode title, then — when a recap exists — "Previously
+/// on {book}. {recap}". With no recap the episode starts directly with its
+/// title (architecture §4.5 fallback).
+pub fn host_intro(title: &str, book_title: &str, recap: Option<&str>) -> String {
+    let title = title.trim().trim_end_matches('.').trim_end();
+    let title = if title.is_empty() { "Episode" } else { title };
+    match recap.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => {
+            let book = book_title.trim();
+            let book = if book.is_empty() { "the story" } else { book };
+            let r = r.trim_end_matches(|c: char| c.is_whitespace());
+            let r = if r.ends_with(['.', '!', '?']) {
+                r.to_string()
+            } else {
+                format!("{r}.")
+            };
+            format!("{title}. Previously on {book}. {r}")
+        }
+        None => format!("{title}."),
     }
 }
 
@@ -207,7 +232,7 @@ pub fn render_episode_with_engine(
     // Host header: episode title (dual-voice mode, §4.3).
     let mut prev_was_header = false;
     if let Some(host) = opts.host {
-        let header = format!("{}.", ep.title.trim_end_matches('.'));
+        let header = host_intro(&ep.title, &book.title, opts.recap.as_deref());
         for chunk in chunk_paragraph(&header) {
             if prev_was_header {
                 samples.extend(std::iter::repeat_n(0.0f32, silence_ms(350, sample_rate)));
@@ -348,5 +373,29 @@ mod tests {
         assert_eq!(o.host, voice_by_name("am_adam"));
         assert_eq!(o.ambience_volume, 0.12);
         assert!(o.strip_citations);
+        assert!(o.recap.is_none());
+    }
+
+    #[test]
+    fn host_intro_uses_recap_only_when_present() {
+        assert_eq!(
+            host_intro("The Hot Zone.", "The Hot Zone", None),
+            "The Hot Zone."
+        );
+        let with = host_intro(
+            "A Monkey's Fever",
+            "The Hot Zone",
+            Some("Charles Monet drove to a hospital with a headache."),
+        );
+        assert_eq!(
+            with,
+            "A Monkey's Fever. Previously on The Hot Zone. Charles Monet drove to a hospital with a headache."
+        );
+        // Empty/blank recap falls back to the plain title.
+        assert_eq!(host_intro("Title", "Book", Some("   ")), "Title.");
+        assert_eq!(
+            host_intro("Title", "Book", Some("One sentence without a stop")),
+            "Title. Previously on Book. One sentence without a stop."
+        );
     }
 }

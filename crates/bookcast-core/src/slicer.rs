@@ -889,9 +889,11 @@ pub fn move_cut(
         ));
     }
     if let Some(next) = plan.episodes.get(idx + 1) {
-        if new_end_block >= next.start_block {
+        // The next episode must keep at least one block (`new_end` can move
+        // to its second-to-last block at most).
+        if new_end_block >= next.end_block {
             return Err(EditError::InvalidCut(
-                "cut cannot pass the next episode's first block; merge instead".into(),
+                "cut cannot leave the next episode empty; merge instead".into(),
             ));
         }
     }
@@ -906,10 +908,13 @@ pub fn move_cut(
             )))
         }
     }
+    let right_sec = book.section_of_block(new_end_block + 1);
     plan.episodes[idx].end_block = new_end_block;
     if let Some(next) = plan.episodes.get_mut(idx + 1) {
         next.start_block = new_end_block + 1;
-        next.chapter_index = new_sec.unwrap();
+        if let Some(sec) = right_sec {
+            next.chapter_index = sec;
+        }
     }
     let (a_words, b_words) = {
         let a = &plan.episodes[idx];
@@ -927,6 +932,118 @@ pub fn move_cut(
     }
     renumber_preview(plan);
     Ok(())
+}
+
+/// Snippets + valid nearby paragraph breaks offered to the optional Ollama
+/// cut-point assist (§4.2). The model only picks an index into this list;
+/// every candidate is a position the slicer itself allows (`move_cut`) and
+/// keeps both episodes within the 0.65–1.35× target band (or is the current
+/// cut). Empty when there is nothing to choose (by-chapter mode, excluded
+/// episode, last episode, no legal neighbour).
+pub fn cut_options(
+    book: &CanonicalBook,
+    plan: &EpisodePlan,
+    idx: usize,
+) -> Vec<crate::ollama::CutCandidate> {
+    let (Some(ep), Some(next)) = (plan.episodes.get(idx), plan.episodes.get(idx + 1)) else {
+        return Vec::new();
+    };
+    let Some(target) = plan.target_words else {
+        return Vec::new();
+    };
+    if ep.excluded || next.excluded {
+        return Vec::new();
+    }
+    let t = target as f64;
+    let lo = MIN_PART_FRACTION * t;
+    let hi = MAX_PART_FRACTION * t;
+
+    let make = |end_block: u32| -> Option<crate::ollama::CutCandidate> {
+        if end_block < ep.start_block || end_block >= next.end_block {
+            return None;
+        }
+        let words_left = words_between(book, ep.start_block, end_block);
+        let words_right = words_between(book, end_block + 1, next.end_block);
+        if words_left == 0 || words_right == 0 {
+            return None;
+        }
+        // Offer only breaks that don't wreck the plan's length guarantees
+        // (the current cut stays on the list even if it was relaxed).
+        if end_block != ep.end_block
+            && !((words_left as f64) >= lo
+                && (words_left as f64) <= hi
+                && (words_right as f64) >= lo
+                && (words_right as f64) <= hi)
+        {
+            return None;
+        }
+        let mut trial = plan.clone();
+        move_cut(&mut trial, book, idx, end_block).ok()?;
+        let mut before_words: Vec<&str> = Vec::new();
+        let mut after_words: Vec<&str> = Vec::new();
+        for sec in &book.sections {
+            for b in &sec.blocks {
+                let id = b.id();
+                if id >= ep.start_block && id <= end_block {
+                    if let Some(text) = b.text() {
+                        before_words.extend(text.split_whitespace());
+                    }
+                } else if id > end_block && id <= next.end_block {
+                    if let Some(text) = b.text() {
+                        after_words.extend(text.split_whitespace());
+                    }
+                }
+            }
+        }
+        let before = before_words[before_words.len().saturating_sub(35)..].join(" ");
+        let after = after_words[..after_words.len().min(35)].join(" ");
+        Some(crate::ollama::CutCandidate {
+            end_block,
+            words_left,
+            words_right,
+            before,
+            after,
+        })
+    };
+
+    let current = make(ep.end_block);
+    // Nearest legal break on each side of the current cut (within ±0.4·T
+    // words, so the alternatives are genuinely "nearby").
+    let max_shift = (t * 0.4) as usize;
+    let mut before_opt: Option<crate::ollama::CutCandidate> = None;
+    let mut after_opt: Option<crate::ollama::CutCandidate> = None;
+    for j in ep.start_block..next.end_block {
+        if j == ep.end_block {
+            continue;
+        }
+        let Some(c) = make(j) else { continue };
+        if j < ep.end_block {
+            let shift = current.as_ref().map_or(usize::MAX, |cur| {
+                cur.words_left.saturating_sub(c.words_left)
+            });
+            if shift <= max_shift && before_opt.as_ref().is_none_or(|o| j > o.end_block) {
+                before_opt = Some(c);
+            }
+        } else {
+            let shift = current.as_ref().map_or(usize::MAX, |cur| {
+                c.words_left.saturating_sub(cur.words_left)
+            });
+            if shift <= max_shift && after_opt.as_ref().is_none_or(|o| j < o.end_block) {
+                after_opt = Some(c);
+            }
+        }
+    }
+    let mut out: Vec<crate::ollama::CutCandidate> = Vec::with_capacity(3);
+    if let Some(c) = before_opt {
+        out.push(c);
+    }
+    if let Some(c) = current {
+        out.push(c);
+    }
+    if let Some(c) = after_opt {
+        out.push(c);
+    }
+    out
 }
 
 /// Merge episodes `idx` and `idx+1` into one (title = first episode's base).
@@ -1089,6 +1206,94 @@ mod edit_tests {
         assert_eq!(plan.episodes[1].start_block, 9);
         assert_eq!(plan.episodes[1].word_count, 1100);
         assert!(move_cut(&mut plan, &book, 0, 19).is_err());
+    }
+
+    #[test]
+    fn move_cut_can_shift_right_within_chapter() {
+        let book = make_book(vec![vec![100; 20]]);
+        let mut plan = plan3(&book);
+        assert_eq!(plan.episodes[0].end_block, 9);
+        move_cut(&mut plan, &book, 0, 12).unwrap();
+        assert_eq!(plan.episodes[0].end_block, 12);
+        assert_eq!(plan.episodes[0].word_count, 1300);
+        assert_eq!(plan.episodes[1].start_block, 13);
+        assert_eq!(plan.episodes[1].word_count, 700);
+        assert!(!plan.episodes[0].relaxed && !plan.episodes[1].relaxed);
+        // Cannot empty the next episode.
+        assert!(move_cut(&mut plan, &book, 0, 19).is_err());
+        // Cannot cross into a different chapter.
+        let two = make_book(vec![vec![100; 12], vec![100; 12]]);
+        let mut p2 = plan_book(
+            &two,
+            SliceOptions {
+                mode: SliceMode::Preset { target_words: 600 },
+                include_front_back: false,
+            },
+        );
+        // Find a cut before the chapter boundary and try to push it past it.
+        if let Some(i) = p2
+            .episodes
+            .iter()
+            .position(|e| e.chapter_index == 0 && e.end_block == 11)
+        {
+            assert!(move_cut(&mut p2, &two, i, 12).is_err());
+        }
+    }
+
+    #[test]
+    fn cut_options_offer_nearby_valid_breaks_only() {
+        let book = make_book(vec![vec![50; 60]]);
+        let mk = |n: u32, start: u32, end: u32| EpisodePlanItem {
+            episode_number: n,
+            title: format!("Ep {n}"),
+            chapter_index: 0,
+            start_block: start,
+            end_block: end,
+            word_count: (end - start + 1) as usize * 50,
+            part: None,
+            relaxed: false,
+            excluded: false,
+        };
+        let mut plan = EpisodePlan {
+            book_id: "edit-test".into(),
+            title: "Edit Test".into(),
+            target_words: Some(1000),
+            episodes: vec![mk(1, 0, 19), mk(2, 20, 39), mk(3, 40, 59)],
+            total_words: 3000,
+        };
+        let opts = cut_options(&book, &plan, 0);
+        assert_eq!(
+            opts.iter().map(|o| o.end_block).collect::<Vec<_>>(),
+            vec![18, 19, 20],
+            "nearest valid break each side plus current"
+        );
+        let cur = &opts[1];
+        assert_eq!(cur.words_left, 1000);
+        assert_eq!(cur.words_right, 1000);
+        assert_eq!(cur.before.split_whitespace().count(), 35);
+        assert_eq!(cur.after.split_whitespace().count(), 35);
+        // Every offered option is accepted by move_cut.
+        for o in &opts {
+            let mut p = plan.clone();
+            move_cut(&mut p, &book, 0, o.end_block).unwrap();
+        }
+        // Last episode / excluded / by-chapter → nothing to assist.
+        assert!(cut_options(&book, &plan, 2).is_empty());
+        plan.episodes[1].excluded = true;
+        assert!(cut_options(&book, &plan, 0).is_empty());
+        plan.episodes[1].excluded = false;
+        plan.target_words = None;
+        assert!(cut_options(&book, &plan, 0).is_empty());
+        // Options never push an episode outside the 0.65–1.35× band:
+        // with only 5 paragraphs (250 words) on the left of an off-centre
+        // cut, no earlier break qualifies, only current (+ any valid right).
+        plan.target_words = Some(1000);
+        plan.episodes[0].end_block = 4;
+        plan.episodes[0].word_count = 250;
+        plan.episodes[1].start_block = 5;
+        plan.episodes[1].word_count = 1750;
+        let opts = cut_options(&book, &plan, 0);
+        assert!(opts.iter().all(|o| o.end_block >= 4));
     }
 
     #[test]

@@ -4,8 +4,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   api,
   assetUrl,
+  MOODS,
   type BookSummary,
   type EpisodeRow,
+  type OllamaStatusDto,
   type PreviewDto,
   type SettingsDto,
   type VoiceDto,
@@ -110,7 +112,18 @@ export default function App() {
       });
       void event;
     }).then((u) => (unlisten = u));
-    return () => unlisten?.();
+    let unlistenBook: (() => void) | undefined;
+    void listen<string>("book://updated", (event) => {
+      void refreshBooks();
+      setSelectedId((current) => {
+        if (current && current === event.payload) void refreshEpisodes(current);
+        return current;
+      });
+    }).then((u) => (unlistenBook = u));
+    return () => {
+      unlisten?.();
+      unlistenBook?.();
+    };
   }, [refreshBooks, refreshEpisodes, showError]);
 
   const selectBook = useCallback(
@@ -713,6 +726,15 @@ function EpisodeList({
     }
   };
 
+  const saveOptions = async (mood: string | null, recapsEnabled: boolean | null) => {
+    try {
+      const updated = await api.updateBookOptions(book.id, mood, recapsEnabled);
+      onBookChanged({ ...book, ...updated });
+    } catch (e) {
+      onError(e);
+    }
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className={`bg-gradient-to-r p-4 ${MOOD_GRADIENTS[book.moodPreset] ?? MOOD_GRADIENTS.neutral_warm}`}>
@@ -743,6 +765,35 @@ function EpisodeList({
                 void saveVoices(book.narratorVoice, book.hostVoice, Number(e.target.value))
               }
             />
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300">
+            Mood
+            <select
+              className="rounded-md bg-slate-800 px-2 py-1 text-sm text-slate-100"
+              value={book.moodPreset}
+              onChange={(e) => void saveOptions(e.target.value, null)}
+              title="Ambience mood for cover art (set by Ollama / keywords; override here)"
+            >
+              {MOODS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+              {!MOODS.some((m) => m.id === book.moodPreset) && (
+                <option value={book.moodPreset}>{book.moodPreset}</option>
+              )}
+            </select>
+          </label>
+          <label
+            className="flex items-center gap-1.5 text-xs text-slate-300"
+            title="Host reads a two-sentence “Previously on…” recap generated from the previous episode (requires Ollama; skipped cleanly when offline)"
+          >
+            <input
+              type="checkbox"
+              checked={book.recapsEnabled}
+              onChange={(e) => void saveOptions(null, e.target.checked)}
+            />
+            Recaps
           </label>
           <div className="ml-auto flex gap-2">
             <button
@@ -812,6 +863,11 @@ function EpisodeList({
                     : ""}
                   {ep.status === "error" && ep.errorMessage ? ` · ${ep.errorMessage}` : ""}
                 </div>
+                {ep.recapText && (
+                  <div className="mt-0.5 line-clamp-2 text-xs text-slate-400 italic">
+                    <span className="text-amber-400/80 not-italic">Recap:</span> {ep.recapText}
+                  </div>
+                )}
               </div>
               <Badge status={ep.status} />
               {ep.audioPath && ep.status === "ready" ? (
@@ -869,12 +925,28 @@ function PreviewEditor({
 }) {
   const [editingTitle, setEditingTitle] = useState<number | null>(null);
   const [dip, setDip] = useState("");
+  const [assistBusy, setAssistBusy] = useState(false);
+  const [assistNote, setAssistNote] = useState<string | null>(null);
 
   const call = async (fn: () => Promise<PreviewDto>) => {
     try {
       onChanged(await fn());
     } catch (e) {
       onError(e);
+    }
+  };
+
+  const assistCuts = async () => {
+    try {
+      setAssistBusy(true);
+      setAssistNote(null);
+      const r = await api.assistCuts(preview.bookId);
+      onChanged(r.preview);
+      setAssistNote(r.note);
+    } catch (e) {
+      onError(e);
+    } finally {
+      setAssistBusy(false);
     }
   };
 
@@ -897,14 +969,29 @@ function PreviewEditor({
             Nothing renders until you confirm.
           </p>
         </div>
-        <button
-          disabled={busy}
-          onClick={onConfirm}
-          className="rounded-lg bg-amber-500 px-4 py-2 font-medium text-slate-950 hover:bg-amber-400 disabled:opacity-50"
-        >
-          Confirm plan
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            disabled={busy || assistBusy}
+            onClick={() => void assistCuts()}
+            className="rounded-lg bg-slate-800 px-3 py-2 text-sm text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            title="Ask Ollama to pick the most natural nearby break for each cut (optional; fails gracefully when offline)"
+          >
+            {assistBusy ? "Asking Ollama…" : "Assist cuts (Ollama)"}
+          </button>
+          <button
+            disabled={busy}
+            onClick={onConfirm}
+            className="rounded-lg bg-amber-500 px-4 py-2 font-medium text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+          >
+            Confirm plan
+          </button>
+        </div>
       </div>
+      {assistNote && (
+        <div className="border-b border-sky-900 bg-sky-950/50 px-4 py-2 text-xs text-sky-200">
+          {assistNote}
+        </div>
+      )}
       <ol className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
         {preview.episodes.map((ep) => (
           <li
@@ -1036,6 +1123,22 @@ function SettingsPanel({
   const [pronText, setPronText] = useState(
     () => settings.pronunciationPairs.map((p) => `${p.find} = ${p.say}`).join("\n"),
   );
+  const [ollama, setOllama] = useState<OllamaStatusDto | null>(null);
+  const [checking, setChecking] = useState(false);
+  const checkOllama = async (url?: string) => {
+    try {
+      setChecking(true);
+      setOllama(await api.ollamaModels(url ?? draft.ollamaUrl));
+    } catch (e) {
+      onError(e);
+    } finally {
+      setChecking(false);
+    }
+  };
+  useEffect(() => {
+    void checkOllama(settings.ollamaUrl);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const browseModelDir = async () => {
     try {
       const picked = await open({ directory: true, multiple: false });
@@ -1077,6 +1180,10 @@ function SettingsPanel({
         })
         .filter((p): p is { find: string; say: string } => p !== null && p.say.length > 0);
       await api.setSetting("pronunciation_pairs", JSON.stringify(pairs));
+      await api.setSetting("ollama_enabled", draft.ollamaEnabled ? "1" : "0");
+      await api.setSetting("ollama_url", draft.ollamaUrl);
+      await api.setSetting("ollama_model", draft.ollamaModel);
+      await api.setSetting("auto_recaps", draft.autoRecaps ? "1" : "0");
       onSaved();
       onClose();
     } catch (e) {
@@ -1102,7 +1209,7 @@ function SettingsPanel({
   return (
     <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/60" onClick={onClose}>
       <div
-        className="w-full max-w-md space-y-3 rounded-xl bg-slate-900 p-5 shadow-2xl"
+        className="max-h-[90vh] w-full max-w-md space-y-3 overflow-y-auto rounded-xl bg-slate-900 p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <h2 className="text-lg font-semibold">Settings</h2>
@@ -1219,6 +1326,83 @@ function SettingsPanel({
             One pair per line: find = say. Applied to every render (all books).
           </span>
         </label>
+        <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-300">Ollama (optional, local)</span>
+            {checking ? (
+              <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                checking…
+              </span>
+            ) : ollama?.connected ? (
+              <span className="rounded bg-emerald-900 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                connected · {ollama.models.length} model{ollama.models.length === 1 ? "" : "s"}
+              </span>
+            ) : (
+              <span
+                className="rounded bg-red-900 px-1.5 py-0.5 text-[10px] text-red-200"
+                title={ollama?.error ?? "not checked"}
+              >
+                offline
+              </span>
+            )}
+          </div>
+          <label className="flex items-center gap-2 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              checked={draft.ollamaEnabled}
+              onChange={(e) => setDraft({ ...draft, ollamaEnabled: e.target.checked })}
+            />
+            Enable Ollama enhancements (mood, titles, recaps, cut assist)
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs text-slate-400">Server URL (localhost only)</span>
+            <span className="flex gap-2">
+              <input
+                className="min-w-0 flex-1 rounded-md bg-slate-800 px-2 py-1.5 text-sm"
+                value={draft.ollamaUrl}
+                onChange={(e) => setDraft({ ...draft, ollamaUrl: e.target.value })}
+                placeholder="http://localhost:11434"
+              />
+              <button
+                type="button"
+                className="shrink-0 rounded-md bg-slate-800 px-3 py-1.5 text-sm hover:bg-slate-700"
+                onClick={() => void checkOllama(draft.ollamaUrl)}
+              >
+                Test
+              </button>
+            </span>
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs text-slate-400">Model</span>
+            <select
+              className="w-full rounded-md bg-slate-800 px-2 py-1.5 text-sm text-slate-100"
+              value={draft.ollamaModel}
+              onChange={(e) => setDraft({ ...draft, ollamaModel: e.target.value })}
+            >
+              <option value="">Auto (first installed)</option>
+              {(ollama?.models ?? []).map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+              {draft.ollamaModel && !(ollama?.models ?? []).includes(draft.ollamaModel) && (
+                <option value={draft.ollamaModel}>{draft.ollamaModel} (not listed)</option>
+              )}
+            </select>
+          </label>
+          <label className="flex items-center gap-2 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              checked={draft.autoRecaps}
+              onChange={(e) => setDraft({ ...draft, autoRecaps: e.target.checked })}
+            />
+            Auto-recap (“Previously on…”)
+          </label>
+          <span className="block text-[11px] text-slate-500">
+            Everything degrades gracefully: with Ollama off or returning bad output, renders still
+            use keyword moods, plan titles, and no recap.
+          </span>
+        </div>
         <div className="flex justify-end gap-2 pt-2">
           <button className="rounded-md bg-slate-800 px-3 py-1.5 text-sm" onClick={onClose}>
             Cancel

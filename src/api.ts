@@ -23,6 +23,7 @@ export interface BookRow {
   fileHash: string | null;
   targetMinutes: number | null;
   planConfirmed: boolean;
+  recapsEnabled: boolean;
   createdAt: number;
 }
 
@@ -98,7 +99,33 @@ export interface SettingsDto {
   defaultHostVoice: string;
   defaultAmbienceVolume: number;
   pronunciationPairs: PronPair[];
+  ollamaEnabled: boolean;
+  ollamaUrl: string;
+  ollamaModel: string;
+  autoRecaps: boolean;
 }
+
+export interface OllamaStatusDto {
+  connected: boolean;
+  models: string[];
+  error: string | null;
+}
+
+export interface AssistReport {
+  preview: PreviewDto;
+  changed: boolean;
+  checked: number;
+  note: string;
+}
+
+export const MOODS: { id: string; label: string }[] = [
+  { id: "neutral_warm", label: "Neutral Warm" },
+  { id: "horror_dark", label: "Horror Dark" },
+  { id: "adventure_pulse", label: "Adventure Pulse" },
+  { id: "scifi_synth", label: "Sci-Fi Synth" },
+  { id: "mystery_noir", label: "Mystery Noir" },
+  { id: "study_lofi", label: "Study Lofi" },
+];
 
 export interface ExportReport {
   dir: string;
@@ -149,4 +176,9 @@ export const api = {
   voices: () => invoke<VoiceDto[]>("voices"),
   exportBook: (bookId: string, outDir: string) =>
     invoke<ExportReport>("export_book", { bookId, outDir }),
+  ollamaModels: (url?: string) =>
+    invoke<OllamaStatusDto>("ollama_models", { url: url ?? null }),
+  assistCuts: (bookId: string) => invoke<AssistReport>("assist_cuts", { bookId }),
+  updateBookOptions: (bookId: string, mood: string | null, recapsEnabled: boolean | null) =>
+    invoke<BookRow>("update_book_options", { bookId, mood, recapsEnabled }),
 };

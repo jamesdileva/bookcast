@@ -9,6 +9,7 @@ pub mod db;
 pub mod epub;
 pub mod export;
 pub mod model;
+pub mod ollama;
 pub mod pdf;
 pub mod sanitize;
 pub mod slicer;
