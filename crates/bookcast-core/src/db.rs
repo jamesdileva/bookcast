@@ -261,6 +261,37 @@ impl Db {
         Ok(())
     }
 
+    /// Fresh parse replaces the plan: drop old episode rows (their ranges and
+    /// audio no longer match the new text) and mark the plan unconfirmed.
+    /// Returns the old audio paths so the caller can delete the files.
+    pub fn replace_plan_after_reparse(&self, book_id: &str) -> Result<Vec<String>> {
+        let paths: Vec<String> = self
+            .list_episodes(book_id)?
+            .into_iter()
+            .filter_map(|e| e.audio_path)
+            .collect();
+        self.conn
+            .execute("DELETE FROM episodes WHERE book_id = ?1", params![book_id])?;
+        self.set_plan_confirmed(book_id, false)?;
+        Ok(paths)
+    }
+
+    /// Update title/author/mood from a fresh parse (voices and audio settings
+    /// stay untouched).
+    pub fn refresh_book_metadata(
+        &self,
+        book_id: &str,
+        title: &str,
+        author: Option<&str>,
+        mood_preset: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE books SET title=?2, author=?3, mood_preset=?4 WHERE id=?1",
+            params![book_id, title, author, mood_preset],
+        )?;
+        Ok(())
+    }
+
     pub fn set_plan_confirmed(&self, book_id: &str, confirmed: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE books SET plan_confirmed = ?2 WHERE id = ?1",
@@ -582,6 +613,36 @@ mod tests {
         let re = db.get_episode(&eps2[1].id).unwrap().unwrap();
         assert_eq!(re.playback_position_sec, 42.0);
         assert_eq!(re.playback_block, Some(12));
+    }
+
+    #[test]
+    fn reparse_replaces_plan_and_keeps_book_audio_settings() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_book(&book("b1")).unwrap();
+        db.confirm_plan("b1", &[ep(1, 0, 9), ep(2, 10, 19)])
+            .unwrap();
+        let eps = db.list_episodes("b1").unwrap();
+        db.complete_render(&eps[0].id, "old1.mp3", 540.0, "h")
+            .unwrap();
+        db.update_book_voices("b1", "af_kore", Some("am_liam"), Some(0.2), None)
+            .unwrap();
+
+        let audio = db.replace_plan_after_reparse("b1").unwrap();
+        assert_eq!(audio, vec!["old1.mp3".to_string()]);
+        assert!(db.list_episodes("b1").unwrap().is_empty());
+        assert!(!db.get_book("b1").unwrap().unwrap().plan_confirmed);
+        // voices/volume survive
+        let b = db.get_book("b1").unwrap().unwrap();
+        assert_eq!(b.narrator_voice, "af_kore");
+        assert_eq!(b.host_voice, "am_liam");
+        assert_eq!(b.ambience_volume, 0.2);
+
+        db.refresh_book_metadata("b1", "New Title", Some("New Author"), "mystery_noir")
+            .unwrap();
+        let b = db.get_book("b1").unwrap().unwrap();
+        assert_eq!(b.title, "New Title");
+        assert_eq!(b.author.as_deref(), Some("New Author"));
+        assert_eq!(b.mood_preset, "mystery_noir");
     }
 
     #[test]

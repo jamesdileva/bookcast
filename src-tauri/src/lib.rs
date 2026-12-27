@@ -82,7 +82,11 @@ pub struct PreviewDto {
 }
 
 #[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ImportResult {
     Preview { preview: PreviewDto },
     Duplicate { book_id: String },
@@ -444,6 +448,93 @@ async fn import_book(state: State<'_, AppState>, path: String) -> CmdResult<Impo
     Ok(ImportResult::Preview {
         preview: preview_dto(&book, &plan, false),
     })
+}
+
+/// Re-parse a stored book with the current parser (e.g. after a parser fix).
+/// Keeps id, voices and audio settings; replaces the parsed book, draft and
+/// any episodes (old block ranges/audio are invalid after re-parsing).
+#[tauri::command]
+async fn reparse_book(state: State<'_, AppState>, book_id: String) -> CmdResult<PreviewDto> {
+    let row = {
+        let db = db_lock(&state);
+        db.get_book(&book_id)
+            .map_err(serr)?
+            .ok_or("book not found")?
+    };
+    let mut src = PathBuf::from(&row.source_path);
+    if !src.is_file() {
+        let lib = library_dir(&state.shared.data_dir, &book_id);
+        src = match ["pdf", "epub"]
+            .iter()
+            .map(|e| lib.join(format!("source.{e}")))
+            .find(|p| p.is_file())
+        {
+            Some(p) => p,
+            None => return Err(format!("source file missing: {}", row.source_path)),
+        };
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "pdf" && ext != "epub" {
+        return Err(format!("unsupported stored source type '.{ext}'"));
+    }
+    let bytes = std::fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if row.file_hash.as_deref().is_some_and(|h| h != hash) {
+        return Err("stored source file no longer matches this book".into());
+    }
+    let (book, _report) = if ext == "pdf" {
+        bookcast_core::pdf::parse_pdf_bytes(&bytes).map_err(serr)?
+    } else {
+        parse_epub_bytes(&bytes).map_err(serr)?
+    };
+    let opts = SliceOptions {
+        mode: match row.target_minutes {
+            Some(m) => SliceMode::Preset {
+                target_words: target_words_for_minutes(m),
+            },
+            None => SliceMode::ByChapter,
+        },
+        include_front_back: false,
+    };
+    let plan = plan_book(&book, opts);
+
+    let old_audio = {
+        let db = db_lock(&state);
+        let paths = db.replace_plan_after_reparse(&book_id).map_err(serr)?;
+        db.refresh_book_metadata(
+            &book_id,
+            &book.title,
+            book.author.as_deref(),
+            &book.detected_mood,
+        )
+        .map_err(serr)?;
+        paths
+    };
+    for p in old_audio {
+        let _ = std::fs::remove_file(p);
+    }
+    let dir = library_dir(&state.shared.data_dir, &book_id);
+    std::fs::create_dir_all(dir.join("episodes")).map_err(serr)?;
+    let parsed_json = serde_json::to_string_pretty(&book).map_err(serr)?;
+    std::fs::write(dir.join("parsed_book.json"), parsed_json).map_err(serr)?;
+    let draft = Draft {
+        book: book.clone(),
+        plan: plan.clone(),
+    };
+    save_draft(&state, &book_id, &draft)?;
+    state
+        .book_cache
+        .lock()
+        .unwrap()
+        .insert(book_id, book.clone());
+    Ok(preview_dto(&book, &plan, false))
 }
 
 #[tauri::command]
@@ -843,6 +934,7 @@ pub fn run() {
             list_books,
             import_book,
             get_preview,
+            reparse_book,
             preview_move_cut,
             preview_merge,
             preview_split,

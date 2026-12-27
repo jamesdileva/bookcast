@@ -116,6 +116,7 @@ export const api = {
   listBooks: () => invoke<BookSummary[]>("list_books"),
   importBook: (path: string) => invoke<ImportResult>("import_book", { path }),
   getPreview: (bookId: string) => invoke<PreviewDto>("get_preview", { bookId }),
+  reparseBook: (bookId: string) => invoke<PreviewDto>("reparse_book", { bookId }),
   previewMoveCut: (bookId: string, index: number, newEndBlock: number) =>
     invoke<PreviewDto>("preview_move_cut", { bookId, index, newEndBlock }),
   previewMerge: (bookId: string, index: number) =>

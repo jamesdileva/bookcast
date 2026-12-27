@@ -5,6 +5,38 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-25 — Fix: re-import duplicate bug + re-parse for existing books
+
+**Report:** previously imported Hot Zone still garbled (parsed text is
+persisted in SQLite/library at import, so the parser fix needs a re-parse);
+re-importing the same file errored `invalid args bookId for command
+get_preview: missing required key bookId`.
+
+**Root causes**
+
+1. `ImportResult` used `#[serde(tag="kind", rename_all="camelCase")]` but
+   the variant field `book_id` stayed snake_case → JS `result.bookId` was
+   `undefined` → `selectBook(undefined)` → `get_preview` with no bookId.
+   Fixed with `rename_all_fields = "camelCase"` (no API shape change).
+2. Duplicate import only selected the old book — no way to refresh parsed
+   text. Added `reparse_book(book_id)`: reads the stored `source.*` copy,
+   re-parses with the current parser, replaces `parsed_book.json` + draft,
+   deletes old episodes/audio and resets `plan_confirmed` (old block ranges
+   are invalid), keeps voices/volume/settings; DB helpers
+   `replace_plan_after_reparse` + `refresh_book_metadata` (tested).
+   UI: import of an existing book opens a prompt (Re-parse / Open existing /
+   Cancel); EpisodeList gains a Re-parse button.
+
+**Decisions:** re-parse is explicit (not automatic on startup) because it
+discards existing episodes; sources are already stored in the library copy,
+so no re-pick needed; parser changes don't need a schema version because the
+user triggers the refresh.
+
+**Verification:** fmt/clippy/test root + src-tauri ✓ (new DB test);
+pnpm typecheck/build ✓. Exe rebuilt for immediate Hot Zone re-parse.
+
+---
+
 ## 2026-12-23 — Fix: Hot Zone PDF garbled spacing (per-glyph streams + CTM)
 
 **Report:** Hot Zone PDF imported with garbled/spaced-out words in the app.

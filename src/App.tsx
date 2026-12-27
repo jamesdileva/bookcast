@@ -45,6 +45,11 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reparsePrompt, setReparsePrompt] = useState<{
+    bookId: string;
+    title: string;
+    fromDuplicate: boolean;
+  } | null>(null);
 
   const [playing, setPlaying] = useState<EpisodeRow | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -133,10 +138,17 @@ export default function App() {
       });
       if (!picked || Array.isArray(picked)) return;
       setBusy(true);
+      const before = books;
       const result = await api.importBook(picked);
-      await refreshBooks();
+      const refreshed = await api.listBooks();
+      setBooks(refreshed);
       if (result.kind === "duplicate") {
-        await selectBook(result.bookId);
+        const existing = refreshed.find((b) => b.id === result.bookId) ?? before.find((b) => b.id === result.bookId);
+        setReparsePrompt({
+          bookId: result.bookId,
+          title: existing?.title ?? "This book",
+          fromDuplicate: true,
+        });
       } else {
         setPreview(result.preview);
         setSelectedId(result.preview.bookId);
@@ -148,7 +160,29 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [refreshBooks, selectBook, showError]);
+  }, [books, refreshBooks, showError]);
+
+  const reparseBook = useCallback(
+    async (bookId: string) => {
+      try {
+        setBusy(true);
+        setReparsePrompt(null);
+        const p = await api.reparseBook(bookId);
+        setPlaying(null);
+        setIsPlaying(false);
+        setPreview(p);
+        setSelectedId(bookId);
+        setEditingPlan(true);
+        setEpisodes([]);
+        await refreshBooks();
+      } catch (e) {
+        showError(e);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [refreshBooks, showError],
+  );
 
   const confirmPlan = useCallback(async () => {
     if (!preview) return;
@@ -283,6 +317,52 @@ export default function App() {
         </div>
       )}
 
+      {reparsePrompt && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">
+            <h2 className="text-base font-semibold text-slate-100">
+              {reparsePrompt.fromDuplicate ? "Already in your library" : "Re-parse book"}
+            </h2>
+            <p className="mt-2 text-sm text-slate-300">
+              {reparsePrompt.fromDuplicate
+                ? `“${reparsePrompt.title}” is already imported. Re-parse it from the stored source file with the current parser?`
+                : `Re-parse “${reparsePrompt.title}” from the stored source file with the current parser?`}
+            </p>
+            <p className="mt-2 text-xs text-amber-300/90">
+              Existing episodes and rendered audio for this book will be removed. Voices and
+              audio settings are kept.
+            </p>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button
+                className="rounded-md bg-slate-800 px-3 py-1.5 text-sm hover:bg-slate-700"
+                onClick={() => setReparsePrompt(null)}
+              >
+                Cancel
+              </button>
+              {reparsePrompt.fromDuplicate && (
+                <button
+                  className="rounded-md bg-slate-800 px-3 py-1.5 text-sm hover:bg-slate-700"
+                  onClick={() => {
+                    const id = reparsePrompt.bookId;
+                    setReparsePrompt(null);
+                    void selectBook(id);
+                  }}
+                >
+                  Open existing
+                </button>
+              )}
+              <button
+                disabled={busy}
+                className="rounded-md bg-amber-500 px-3 py-1.5 text-sm font-medium text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                onClick={() => void reparseBook(reparsePrompt.bookId)}
+              >
+                Re-parse
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="flex min-h-0 flex-1">
         {/* Bookshelf */}
         <aside className="flex w-72 shrink-0 flex-col border-r border-slate-800 bg-slate-900/60">
@@ -392,6 +472,13 @@ export default function App() {
                     showError(e);
                   }
                 }}
+                onReparse={() =>
+                  setReparsePrompt({
+                    bookId: selectedBook.id,
+                    title: selectedBook.title,
+                    fromDuplicate: false,
+                  })
+                }
                 onBookChanged={async (updated) => {
                   setBooks((bs) => bs.map((b) => (b.id === updated.id ? { ...b, ...updated } : b)));
                 }}
@@ -581,6 +668,7 @@ function EpisodeList({
   onPlay,
   onGenerateWhole,
   onEditPlan,
+  onReparse,
   onBookChanged,
   onDelete,
   onError,
@@ -592,6 +680,7 @@ function EpisodeList({
   onPlay: (ep: EpisodeRow) => void;
   onGenerateWhole: () => void;
   onEditPlan: () => void;
+  onReparse: () => void;
   onBookChanged: (b: BookSummary) => void;
   onDelete: () => void;
   onError: (e: unknown) => void;
@@ -673,6 +762,13 @@ function EpisodeList({
               onClick={() => void doExport()}
             >
               Export season…
+            </button>
+            <button
+              className="rounded-md bg-slate-900/70 px-3 py-1.5 text-sm hover:bg-slate-800"
+              onClick={onReparse}
+              title="Re-parse the stored source file with the current parser (fixes garbled text after parser updates)"
+            >
+              Re-parse
             </button>
             <button
               className="rounded-md bg-red-900/70 px-3 py-1.5 text-sm text-red-200 hover:bg-red-900"
