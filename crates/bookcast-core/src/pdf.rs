@@ -843,7 +843,7 @@ fn extract_fragments(
                 if let Some(bytes) = op.operands.last().and_then(string_bytes) {
                     let font = fonts.get(&cur_font).unwrap_or(&default_font);
                     let text = font.decode(&bytes);
-                    if !text.trim().is_empty() {
+                    if !text.is_empty() {
                         let ctm_sx = (ctm[0] * ctm[0] + ctm[1] * ctm[1]).sqrt();
                         let ctm_sy = (ctm[2] * ctm[2] + ctm[3] * ctm[3]).sqrt();
                         let es = eff_size(cur_size, tm_sx, tm_sy) * (ctm_sx + ctm_sy) / 2.0;
@@ -887,7 +887,7 @@ fn extract_fragments(
                             _ => {}
                         }
                     }
-                    if !text.trim().is_empty() {
+                    if !text.is_empty() {
                         let ctm_sx = (ctm[0] * ctm[0] + ctm[1] * ctm[1]).sqrt();
                         let ctm_sy = (ctm[2] * ctm[2] + ctm[3] * ctm[3]).sqrt();
                         let es = eff_size(cur_size, tm_sx, tm_sy) * (ctm_sx + ctm_sy) / 2.0;
@@ -998,11 +998,14 @@ fn fragments_to_lines(frags: Vec<Frag>, width: f64, page_idx: usize) -> Vec<Line
     let mut groups: Vec<(u8, f64, Vec<Frag>)> = Vec::new();
     for f in sorted {
         let c = col_of(&f);
-        // Whitespace-only glyphs attach to the previous group (same column):
-        // their y can jitter by a hair, and losing them loses word spaces.
+        // Whitespace-only glyphs attach to the previous group (same column)
+        // only when they sit on that group's baseline: the same PDF also
+        // emits stray space glyphs at other y positions, and attaching those
+        // steals spaces into the middle of words ("permis s ion.").
         if f.text.trim().is_empty() {
             if let Some(last) = groups.last_mut() {
-                if last.0 == c {
+                let group_size = last.2.iter().map(|g| g.size).fold(0.0f64, f64::max);
+                if last.0 == c && (f.y - last.1).abs() <= (group_size.max(f.size) * 0.35).max(2.0) {
                     last.2.push(f);
                     continue;
                 }
@@ -1089,13 +1092,60 @@ fn normalize_for_match(s: &str) -> String {
         .join(" ")
 }
 
+/// Typographic punctuation that appears in ordinary prose and must not count
+/// as equation symbols (curly quotes/apostrophes on dialogue lines used to
+/// push short all-caps speech over the old 30% threshold).
+fn is_prose_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\''
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '.'
+            | ','
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '—'
+            | '–'
+            | '-'
+            | '…'
+            | '•'
+            | '·'
+            | '&'
+            | '/'
+            | '\\'
+    )
+}
+
 fn symbol_heavy(text: &str) -> bool {
     let nonspace: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if nonspace.is_empty() {
+    if nonspace.len() < 3 {
         return false;
     }
-    let sym = nonspace.iter().filter(|c| !c.is_alphanumeric()).count();
-    sym as f64 / nonspace.len() as f64 > 0.30
+    let math = nonspace
+        .iter()
+        .filter(|c| !c.is_alphanumeric() && !is_prose_punctuation(**c))
+        .count();
+    math >= 2 && math as f64 / nonspace.len() as f64 > 0.30
+}
+
+/// A line made only of scene-break ornaments (`* * *`, `• • •`, `---`).
+fn is_scene_break(text: &str) -> bool {
+    let markers: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    markers.len() >= 3
+        && markers
+            .iter()
+            .all(|c| matches!(c, '*' | '•' | '·' | '~' | '#' | '-'))
 }
 
 fn numeric_heavy(text: &str) -> bool {
@@ -1126,6 +1176,7 @@ fn ends_terminal(s: &str) -> bool {
 enum RawBlock {
     Para(String),
     Sub(String),
+    Break,
 }
 
 pub fn parse_pdf_path(path: &Path) -> Result<(CanonicalBook, ParseReport)> {
@@ -1172,8 +1223,9 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
         .filter(|s| !s.trim().is_empty());
 
     // Outline (bookmarks) via lopdf's toc support.
-    let outline: Vec<(usize, String)> = match doc.get_toc() {
+    let (outline, toc_total): (Vec<(usize, String)>, usize) = match doc.get_toc() {
         Ok(toc) if !toc.toc.is_empty() => {
+            let total = toc.toc.len();
             let min_level = toc.toc.iter().map(|t| t.level).min().unwrap_or(1);
             let mut v: Vec<(usize, String)> = toc
                 .toc
@@ -1184,9 +1236,9 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
                 .collect();
             v.sort_by_key(|(p, _)| *p);
             v.dedup_by_key(|(p, _)| *p);
-            v
+            (v, total)
         }
-        _ => Vec::new(),
+        _ => (Vec::new(), 0),
     };
 
     // Per-page lines.
@@ -1307,6 +1359,15 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
         }
     }
 
+    // Word-accounting baseline for the post-assembly integrity check.
+    let clean_words: usize = pages_lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !skipped_pages.contains(i))
+        .flat_map(|(_, lines)| lines.iter())
+        .map(|l| l.text.split_whitespace().count())
+        .sum();
+
     // Vocabulary for de-hyphenation (words appearing whole, elsewhere).
     let vocab: HashSet<String> = pages_lines
         .iter()
@@ -1330,59 +1391,109 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
             .collect(),
     );
 
-    // Chapter starts.
-    #[derive(Clone)]
-    struct Start {
-        page: usize,
-        line_idx: Option<usize>, // None = first line of page
-        heading: String,
-    }
-    let mut starts: Vec<Start> = Vec::new();
-    let use_outline = !outline.is_empty();
-    if use_outline {
-        for (p, title) in &outline {
-            if *p < pages_lines.len() {
-                starts.push(Start {
-                    page: *p,
-                    line_idx: None,
-                    heading: title.clone(),
-                });
-            }
-        }
-    } else {
-        for (pi, lines) in pages_lines.iter().enumerate() {
-            for (li, line) in lines.iter().enumerate() {
-                let big = median_size > 0.0 && line.size >= median_size * 1.35;
-                let looks_chapter = heading_is_chapter(&line.text)
-                    || (big && line.text.chars().count() <= 90 && !line.text.ends_with('.'));
-                if looks_chapter {
-                    starts.push(Start {
-                        page: pi,
-                        line_idx: Some(li),
-                        heading: line.text.clone(),
-                    });
-                }
-            }
-        }
-        if starts.is_empty() {
-            warn(
-                &mut report,
-                "no bookmarks or chapter headings found; treating the book as one section",
-            );
-        }
-    }
-    let start_at: HashMap<(usize, usize), String> = starts
+    // Chapter starts: outline/bookmarks always win; when the outline only
+    // covers broad parts (sparse TOC, e.g. Part One..Four with no chapter
+    // bookmarks), also detect large-font chapter headings in the body.
+    let outline_at_page: HashMap<usize, String> = outline
         .iter()
-        .map(|s| {
-            let li = s.line_idx.unwrap_or(0);
-            ((s.page, li), s.heading.clone())
-        })
+        .filter(|(p, _)| *p < pages_lines.len())
+        .cloned()
         .collect();
+    let pages_n = pages_lines.len().max(1);
+    let sparse_outline = !outline.is_empty() && (toc_total as f64) / (pages_n as f64) < 0.12;
+    // Body anchor = first chapter-like outline entry that actually points at
+    // a page with text. Guards against front-matter display type and bogus
+    // outline destinations on empty pages.
+    let body_anchor: Option<usize> = if sparse_outline {
+        outline
+            .iter()
+            .find(|(p, title)| {
+                heading_is_chapter(title) && pages_lines.get(*p).is_some_and(|ls| !ls.is_empty())
+            })
+            .map(|(p, _)| *p)
+    } else {
+        None
+    };
+    let hybrid_font_headings = !outline.is_empty() && body_anchor.is_some();
+    let scan_font_headings = outline.is_empty() || hybrid_font_headings;
+
+    // (page, line_idx) -> (heading, lines to consume as the heading)
+    let mut font_starts: HashMap<(usize, usize), (String, usize)> = HashMap::new();
+    if scan_font_headings {
+        let big_threshold = median_size * 1.35;
+        let short_title = |t: &str| {
+            let n = t.trim().chars().count();
+            (2..=90).contains(&n) && !t.trim_end().ends_with('.')
+        };
+        for (pi, lines) in pages_lines.iter().enumerate() {
+            if skipped_pages.contains(&pi) || lines.is_empty() {
+                continue;
+            }
+            if hybrid_font_headings
+                && (pi < body_anchor.unwrap() || outline_at_page.contains_key(&pi))
+            {
+                continue;
+            }
+            let mut li = 0usize;
+            while li < lines.len() {
+                if hybrid_font_headings && li > 0 {
+                    break; // chapters start at the top of a page
+                }
+                let line = &lines[li];
+                let big = median_size > 0.0 && line.size >= big_threshold;
+                let is_candidate = if hybrid_font_headings {
+                    big && short_title(&line.text)
+                } else {
+                    (big && short_title(&line.text))
+                        || (heading_is_chapter(&line.text) && line.text.chars().count() <= 90)
+                };
+                if !is_candidate {
+                    li += 1;
+                    continue;
+                }
+                // Multi-line display headings ("SOMETHING" / "IN THE FOREST")
+                // are one chapter title: merge adjacent same-size large lines.
+                let mut heading = line.text.trim().to_string();
+                let mut consume = 1usize;
+                if big {
+                    let mut prev_y = line.y;
+                    let mut prev_size = line.size;
+                    while li + consume < lines.len() {
+                        let next = &lines[li + consume];
+                        let next_big = median_size > 0.0 && next.size >= big_threshold;
+                        let close = (prev_y - next.y).abs() <= prev_size.max(next.size) * 1.7;
+                        let same_size = (next.size - prev_size).abs() <= prev_size.max(1.0) * 0.2;
+                        if next_big && close && same_size && short_title(&next.text) {
+                            heading.push(' ');
+                            heading.push_str(next.text.trim());
+                            consume += 1;
+                            prev_y = next.y;
+                            prev_size = next.size;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                font_starts.insert((pi, li), (heading, consume));
+                li += consume;
+            }
+        }
+    }
+    if outline.is_empty() && font_starts.is_empty() {
+        warn(
+            &mut report,
+            "no bookmarks or chapter headings found; treating the book as one section",
+        );
+    }
 
     // Assembly.
     let mut raw_sections: Vec<(String, Vec<RawBlock>)> = Vec::new();
     let mut para = String::new();
     let mut prev_line: Option<Line> = None;
+    let mut heading_words = 0usize;
+    let mut break_words = 0usize;
+    let mut equation_delta = 0isize;
+    let mut hyphen_merges = 0usize;
 
     // helper closures can't borrow easily; inline flush via macro-like blocks
     macro_rules! flush_para {
@@ -1402,31 +1513,34 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
         if skipped_pages.contains(&pi) {
             continue;
         }
-        for (li, line) in lines.iter().enumerate() {
-            if let Some(heading) = start_at.get(&(pi, li)) {
+        let outline_heading = outline_at_page.get(&pi);
+        if let Some(heading) = outline_heading {
+            flush_para!();
+            raw_sections.push((heading.clone(), Vec::new()));
+            prev_line = None;
+        }
+        let mut li = 0usize;
+        while li < lines.len() {
+            let line = &lines[li];
+            if li == 0 {
+                if let Some(heading) = outline_heading {
+                    if same_heading_text(&line.text, heading) {
+                        heading_words += line.text.split_whitespace().count();
+                        prev_line = None;
+                        li += 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some((heading, consume)) = font_starts.get(&(pi, li)) {
                 flush_para!();
-                // ensure_section with heading (below) — push if not duplicate-empty
                 raw_sections.push((heading.clone(), Vec::new()));
                 prev_line = None;
-                if use_outline
-                    && li == 0
-                    && line
-                        .text
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect::<String>()
-                        .to_lowercase()
-                        == heading
-                            .chars()
-                            .filter(|c| !c.is_whitespace())
-                            .collect::<String>()
-                            .to_lowercase()
-                {
-                    continue; // repeated chapter title line consumed as heading
+                for k in 0..*consume {
+                    heading_words += lines[li + k].text.split_whitespace().count();
                 }
-                if !use_outline {
-                    continue; // heading line consumed as section heading
-                }
+                li += *consume;
+                continue;
             }
             if raw_sections.is_empty() {
                 raw_sections.push((String::new(), Vec::new()));
@@ -1445,17 +1559,32 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
                     .1
                     .push(RawBlock::Sub(line.text.clone()));
                 prev_line = Some(line.clone());
+                li += 1;
+                continue;
+            }
+
+            if is_scene_break(&line.text) {
+                flush_para!();
+                break_words += line.text.split_whitespace().count();
+                let blocks = &mut raw_sections.last_mut().unwrap().1;
+                if !matches!(blocks.last(), Some(RawBlock::Break)) {
+                    blocks.push(RawBlock::Break);
+                }
+                prev_line = None;
+                li += 1;
                 continue;
             }
 
             if symbol_heavy(&line.text) {
                 flush_para!();
+                equation_delta += line.text.split_whitespace().count() as isize - 2;
                 raw_sections
                     .last_mut()
                     .unwrap()
                     .1
                     .push(RawBlock::Para("Equation omitted.".into()));
                 prev_line = None;
+                li += 1;
                 continue;
             }
 
@@ -1469,18 +1598,19 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
                     let gap_break = same_page && gap > prev.size.max(line.size) * 1.9;
                     let indent_break = same_page
                         && ends_terminal(&prev.text)
-                        && line.x > line.col_left + line.size * 1.1;
+                        && line.x > line.col_left + line.size * 0.75;
                     let short_break = same_page
                         && ends_terminal(&prev.text)
                         && (prev.text.chars().count() as f64) < 0.45 * median_len.max(1.0)
                         && gap > prev.size * 1.3;
                     let page_break = prev.page != line.page
                         && ends_terminal(&prev.text)
-                        && line.x > line.col_left + line.size * 1.1;
+                        && line.x > line.col_left + line.size * 0.75;
                     if gap_break || indent_break || short_break || page_break {
                         flush_para!();
                         para = line.text.clone();
                     } else if let Some(joined) = join_hyphen(&para, &line.text, &vocab) {
+                        hyphen_merges += 1;
                         para = joined;
                     } else {
                         para.push(' ');
@@ -1489,6 +1619,7 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
                 }
             }
             prev_line = Some(line.clone());
+            li += 1;
         }
     }
     flush_para!();
@@ -1514,6 +1645,7 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
                     id,
                     text: t.clone(),
                 },
+                RawBlock::Break => Block::SceneBreak { id },
             });
         }
         sections.push(Section {
@@ -1548,23 +1680,48 @@ pub fn parse_pdf_bytes(bytes: &[u8]) -> Result<(CanonicalBook, ParseReport)> {
     // Mood keyword fallback (§4.5 offline column).
     let mood = detect_mood(&sections);
 
-    Ok((
-        CanonicalBook {
-            book_id: book_id_from_bytes(bytes),
-            title,
-            author: None,
-            source_format: SourceFormat::Pdf,
-            detected_mood: mood,
-            sections,
-        },
-        report,
-    ))
+    let book = CanonicalBook {
+        book_id: book_id_from_bytes(bytes),
+        title,
+        author: None,
+        source_format: SourceFormat::Pdf,
+        detected_mood: mood,
+        sections,
+    };
+
+    let final_words = book.total_words();
+    let accounted = final_words as isize
+        + heading_words as isize
+        + break_words as isize
+        + equation_delta
+        + hyphen_merges as isize;
+    if accounted != clean_words as isize {
+        warn(
+            &mut report,
+            format!(
+                "extraction check mismatch: {final_words} words in sections vs {clean_words} extracted (unaccounted difference: {})",
+                clean_words as isize - accounted
+            ),
+        );
+    }
+
+    Ok((book, report))
 }
 
 fn ensure_section(raw: &mut Vec<(String, Vec<RawBlock>)>, heading: &str) {
     if raw.is_empty() {
         raw.push((heading.to_string(), Vec::new()));
     }
+}
+
+fn same_heading_text(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 fn join_hyphen(para: &str, line: &str, vocab: &HashSet<String>) -> Option<String> {
@@ -1790,6 +1947,65 @@ mod tests {
         assert_eq!(index_sec.unwrap().kind, SectionKind::Back);
     }
 
+    /// Minimal PDF: one Helvetica page per content string, optional outline
+    /// bookmarks as (title, 0-based page index).
+    fn simple_pdf(pages: &[String], bookmarks: &[(&str, usize)]) -> Vec<u8> {
+        let mut doc = lopdf::Document::with_version("1.5");
+        let font_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec()),
+            "Subtype" => Object::Name(b"Type1".to_vec()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+            "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
+        });
+        let pages_id = doc.new_object_id();
+        let mut page_ids = Vec::new();
+        for content in pages {
+            let content_id = make_stream(&mut doc, content);
+            let fonts = dictionary! { "F1" => font_id };
+            let pid = doc.add_object(dictionary! {
+                "Type" => Object::Name(b"Page".to_vec()),
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "Font" => fonts },
+                "Contents" => content_id,
+            });
+            page_ids.push(pid);
+        }
+        let kids: Vec<Object> = page_ids.iter().map(|id| (*id).into()).collect();
+        doc.set_object(
+            pages_id,
+            dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec()),
+                "Kids" => kids,
+                "Count" => pages.len() as i64,
+            },
+        );
+        for (title, page_idx) in bookmarks {
+            doc.add_bookmark(
+                lopdf::Bookmark::new((*title).into(), [0.0, 0.0, 0.0], 0, page_ids[*page_idx]),
+                None,
+            );
+        }
+        let catalog = dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Pages" => pages_id,
+        };
+        let catalog = if bookmarks.is_empty() {
+            doc.add_object(catalog)
+        } else {
+            let outlines_id = doc.build_outline().expect("outline builds");
+            doc.add_object(dictionary! {
+                "Type" => Object::Name(b"Catalog".to_vec()),
+                "Pages" => pages_id,
+                "Outlines" => outlines_id,
+            })
+        };
+        doc.trailer.set("Root", catalog);
+        let mut buf = Cursor::new(Vec::new());
+        doc.save_to(&mut buf).unwrap();
+        buf.into_inner()
+    }
+
     #[test]
     fn scanned_pdf_warns() {
         // Any real scanned-like PDF: reuse fixture but strip text via tiny content.
@@ -1928,7 +2144,9 @@ mod tests {
         let mut content = String::from("BT /F1 12 Tf 1 0 0 1 50 700 Tm");
         for (i, g) in glyphs.iter().enumerate() {
             if i > 0 {
-                content.push_str(" 7 0 Td");
+                // 4pt advances are tighter than the glyph widths (6pt), so
+                // the gap heuristic alone cannot recover the word boundary.
+                content.push_str(" 4 0 Td");
             }
             content.push_str(&format!(" ({g}) Tj"));
         }
@@ -1979,8 +2197,178 @@ mod tests {
     #[test]
     fn symbol_heavy_and_numeric_helpers() {
         assert!(symbol_heavy("∑x = a+b+c+d+e+f"));
+        assert!(symbol_heavy("a + b = c + d"));
         assert!(!symbol_heavy("Normal sentence here."));
+        assert!(!symbol_heavy("“Naw!” C. J. replied. “YEAH.”"));
+        assert!(!symbol_heavy(
+            "“EBOLA ZAIRE BOTH TIMES. I’VE GOT THE RESULTS RIGHT HERE. I CAN PASS THEM TO YOU. TAKE A LOOK.”"
+        ));
+        assert!(!symbol_heavy("“I DON’T KNOW!”"));
+        assert!(is_scene_break("• • •"));
+        assert!(is_scene_break("* * *"));
+        assert!(!is_scene_break("..."));
+        assert!(!is_scene_break("“Naw!” C. J. replied."));
         assert!(numeric_heavy("12 34 56 78 90 11 22 33"));
         assert!(!numeric_heavy("Chapter 12 begins now"));
+    }
+
+    #[test]
+    fn scene_breaks_and_dialog_stay_text() {
+        let page = format!(
+            "{}{}{}{}{}",
+            text_op(50.0, 700.0, 11.0, "The first paragraph sets the scene."),
+            text_op(50.0, 680.0, 11.0, "* * *"),
+            text_op(50.0, 660.0, 11.0, "\"Naw!\" C. J. replied. \"YEAH.\""),
+            text_op(50.0, 640.0, 11.0, "\"I DON'T KNOW!\""),
+            text_op(
+                50.0,
+                620.0,
+                11.0,
+                "This closing line gives this page plenty of text for the scanner check."
+            ),
+        );
+        let (book, _report) =
+            parse_pdf_bytes(&simple_pdf(&[page], &[])).expect("scene fixture parses");
+        let blocks = &book.sections[0].blocks;
+        assert!(
+            blocks.iter().any(|b| matches!(b, Block::SceneBreak { .. })),
+            "expected a scene break: {blocks:?}"
+        );
+        let text: Vec<&str> = blocks.iter().filter_map(|b| b.text()).collect();
+        assert!(
+            text.iter()
+                .any(|t| t.contains("\"Naw!\" C. J. replied. \"YEAH.\"")),
+            "dialog was replaced: {text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("\"I DON'T KNOW!\"")),
+            "caps dialog was replaced: {text:?}"
+        );
+        assert!(text.iter().all(|t| *t != "Equation omitted."));
+    }
+
+    #[test]
+    fn one_em_indent_starts_a_new_paragraph() {
+        let page = format!(
+            "{}{}{}{}",
+            text_op(50.0, 700.0, 10.0, "First paragraph line one ends here."),
+            text_op(50.0, 685.0, 10.0, "Second line still belongs to it."),
+            text_op(60.0, 670.0, 10.0, "Indented line begins a fresh paragraph."),
+            text_op(50.0, 655.0, 10.0, "Another line continues the second one."),
+        );
+        let (book, _report) =
+            parse_pdf_bytes(&simple_pdf(&[page], &[])).expect("indent fixture parses");
+        let blocks = &book.sections[0].blocks;
+        assert_eq!(blocks.len(), 2, "blocks: {blocks:?}");
+        let first = blocks[0].text().unwrap_or("");
+        let second = blocks[1].text().unwrap_or("");
+        assert!(
+            first.contains("Second line still belongs to it."),
+            "{first}"
+        );
+        assert!(
+            second.starts_with("Indented line begins a fresh paragraph."),
+            "{second}"
+        );
+        assert!(second.contains("Another line continues"), "{second}");
+    }
+
+    #[test]
+    fn sparse_outline_adds_font_chapter_headings() {
+        let mut pages = Vec::new();
+        let mut p0 = text_op(50.0, 700.0, 20.0, "Part One");
+        p0.push_str(&text_op(50.0, 660.0, 12.0, "The Shadow of Mount Elgon"));
+        pages.push(p0);
+        let mut p1 = text_op(50.0, 700.0, 16.0, "SOMETHING");
+        p1.push_str(&text_op(50.0, 684.0, 16.0, "IN THE FOREST"));
+        p1.push_str(&text_op(
+            50.0,
+            640.0,
+            11.0,
+            "Body text of the first chapter starts here and runs on.",
+        ));
+        pages.push(p1);
+        let continuation = [
+            "Continuation body on page two describes the morning arrival of the team.",
+            "A different page continues the story with a separate set of words.",
+            "Meanwhile the scientist checks the samples in the laboratory again.",
+            "Later that evening the telephone rings in the quiet kitchen.",
+            "The next morning brings fresh snow across the wide valley.",
+            "Everyone gathers near the window to watch the distant lights.",
+            "An old friend calls from the city with unexpected news.",
+            "The children run outside before the storm reaches the house.",
+            "By noon the wind has shifted and the sky turns clear blue.",
+            "Finally the last chapter closes with a quiet conversation.",
+        ];
+        for text in continuation {
+            pages.push(text_op(50.0, 700.0, 11.0, text));
+        }
+        let bytes = simple_pdf(&pages, &[("Part One", 0)]);
+        let (book, _report) = parse_pdf_bytes(&bytes).expect("sparse outline parses");
+        let headings: Vec<&str> = book.sections.iter().map(|s| s.heading.as_str()).collect();
+        assert!(
+            headings.contains(&"Part One") && headings.contains(&"SOMETHING IN THE FOREST"),
+            "headings: {headings:?}"
+        );
+        let chapter = book
+            .sections
+            .iter()
+            .find(|s| s.heading == "SOMETHING IN THE FOREST")
+            .expect("chapter section");
+        let text: String = chapter
+            .blocks
+            .iter()
+            .filter_map(|b| b.text())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("Body text of the first chapter"));
+        assert!(!text.contains("SOMETHING"));
+    }
+
+    #[test]
+    fn outline_heading_on_textless_page_is_kept() {
+        let p0 = String::new();
+        let p1 = text_op(
+            50.0,
+            700.0,
+            11.0,
+            "This body page follows an image-only cover page and carries the actual text of the book, with enough words to pass the scanned-page character threshold used by the PDF parser.",
+        );
+        let bytes = simple_pdf(&[p0, p1], &[("Cover", 0)]);
+        let (book, _report) = parse_pdf_bytes(&bytes).expect("textless outline page parses");
+        assert_eq!(book.sections[0].heading, "Cover");
+        let text: String = book
+            .sections
+            .iter()
+            .flat_map(|s| s.blocks.iter())
+            .filter_map(|b| b.text())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("This body page follows"));
+    }
+
+    #[test]
+    fn stray_space_glyph_on_other_baseline_ignored() {
+        let mut frags = Vec::new();
+        for (i, ch) in "Hello".chars().enumerate() {
+            frags.push(Frag {
+                x: 50.0 + i as f64 * 4.0,
+                y: 700.0,
+                size: 12.0,
+                width: 6.0,
+                text: ch.to_string(),
+            });
+        }
+        // Stray space glyph from a different baseline sits inside the word's x range.
+        frags.push(Frag {
+            x: 60.0,
+            y: 694.0,
+            size: 12.0,
+            width: 1.5,
+            text: " ".into(),
+        });
+        let lines = fragments_to_lines(frags, 612.0, 0);
+        assert_eq!(lines.len(), 1, "lines: {lines:?}");
+        assert_eq!(lines[0].text, "Hello");
     }
 }

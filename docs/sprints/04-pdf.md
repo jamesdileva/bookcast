@@ -86,3 +86,30 @@ Index→back; scanned-PDF warning; CMap array-form regression; helper units).
 **[HUMAN] listenable check pending** (in-app import + render ep 1 of a novel
 and the textbook). Known v1 limits: figures/sidebars/flowables are
 best-effort (text order may interleave on complex textbook pages); no OCR.
+
+## Post-sprint audit fixes (2026-12-27, Hot Zone against PyMuPDF)
+
+- Kept whitespace-only fragments (word spaces are space glyphs in this PDF);
+  stray off-baseline space glyphs no longer split words.
+- `symbol_heavy` ignores prose punctuation and needs >=2 math chars and >30%
+  non-space math ratio; scene breaks (`* * *`, `• • •`) become `SceneBreak`
+  blocks instead of "Equation omitted.".
+- First-line paragraph indent threshold lowered from >1.1em to >0.75em
+  (same-page and cross-page): Hot Zone went 262 -> 1,372 blocks (median
+  paragraph 56 words), total 100,116 words vs PyMuPDF 100,266; delta 150 =
+  85 heading words + 33 scene-break markers + 32 line-end hyphen merges.
+- Sparse outline (parts only) now adds top-of-page large-font chapter
+  headings, merging multi-line display titles and keeping outline headings on
+  textless pages. Hot Zone: 46 sections (8 front / 36 body / 2 back: 31
+  chapters + 4 parts + Main Characters), all 31 chapters in order, Part One
+  starts with the `THE SHADOW OF MOUNT ELGON` subtitle, Part Two with
+  `THE MONKEY HOUSE`.
+- Slicer: tiny leading block / part-title sections are never isolated as
+  tiny episodes; merged groups use the largest section's heading as title.
+- Trust check: PDF assembly reconciles all clean words into sections/headings/
+  scene breaks/equation replacements/hyphen merges and warns on mismatch.
+  CLI `parse <file> --sections` lists each section's kind, word count,
+  heading, first and last words for boundary verification.
+- Reparsed local regression files with no mismatch warnings: Kahneman 15
+  sections / 2,376 blocks / 190,591 words; King 10 / 6,991 / 244,412;
+  Knight 27 / 27,325 / 876,547.

@@ -5,6 +5,66 @@
 > chose it, what we tried, and what we learned. Newest entries at the top.
 > Agents: update this at the end of every sprint (see `AGENTS.md`).
 
+## 2026-12-27 — Fix: PDF audit (The Hot Zone) — chapters, paragraphs, spaces, integrity check
+
+**Goal:** audit the pure-Rust PDF parser against PyMuPDF on *The Hot Zone*,
+after the Sprint 4 `[HUMAN]` import still showed spelling/heading problems.
+
+**Fixes (each caught by the audit):**
+
+- **Whitespace fragments were dropped** (`trim().is_empty()` filter on Tj/TJ);
+  this PDF encodes word spaces as per-glyph space fragments, so words glued.
+  Kept whitespace fragments in both extraction paths; stray space glyphs at
+  other baselines are now ignored when attaching to a line.
+- **False "Equation omitted." replacements:** `symbol_heavy` counted curly
+  quotes/apostrophes/dashes as math symbols (33 dialogue/copyright blocks
+  lost). It now ignores prose punctuation and requires `>=2` non-prose math
+  chars and `>30%` non-space ratio. `* * *` / bullet scene breaks are
+  `SceneBreak` blocks via `is_scene_break` (deduped).
+- **Paragraph indent threshold:** first-line indents are 1em in this PDF;
+  the old `>1.1em` test merged most paragraphs (262 blocks, 97k words /
+  ~1400-word blocks). Lowered same-page and cross-page indent tests to
+  `>0.75em`, yielding **1,372 blocks** (median paragraph 56 words).
+- **Outline chapters / parts:** outline headings on text-less pages are kept
+  (Cover, Title Page, Map); sparse outlines (parts only, `<0.12` entries/page)
+  are augmented with top-of-page large-font chapter headings, including
+  merged multi-line display titles (`SOMETHING` + `IN THE FOREST`); wording
+  matches outline headings ignoring whitespace/case.
+- **Slicer guard:** tiny leading paragraphs/merged part-title sections can no
+  longer become isolated 5-word episodes; tiny forward-merged groups take the
+  title of the largest section (`SOMETHING IN THE FOREST`, not `Part One`).
+- **Trust/diagnostics:** PDF assembly now reconciles every cleaned line word
+  into (sections + consumed headings + scene-break markers + equation
+  replacements + hyphen merges); a mismatch emits
+  `extraction check mismatch: ...`. CLI `parse ... --sections` prints each
+  section's kind, word count, heading, first and last words for chapter/start
+  verification.
+
+**Hot Zone verification:** 46 sections (8 front, 36 body, 2 back; 31 chapter
+headings in order + 4 parts + Main Characters), 1,372 blocks, 100,116 words.
+PyMuPDF whole-document word count = 100,266; delta 150 = 85 section-heading
+words + 33 omitted scene-break markers (`• • •` ×11) + 32 de-hyphenated
+line-end joins; no missing-chunk mismatch. Empty text pages = 5 (cover,
+title, map, two blanks). Real local files re-parsed with no extraction
+warnings: Kahneman 15 sections / 2,376 blocks / 190,591 words; King 10 /
+6,991 / 244,412; Knight 27 / 27,325 / 876,547.
+
+**Verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace
+--all-targets -- -D warnings`, `cargo test --workspace` (71 core + 10 tts),
+src-tauri fmt/clippy/test, `pnpm typecheck` + `pnpm build` all pass. New
+tests cover 1em paragraph breaks, scene breaks/dialogue, sparse-outline font
+chapter headings, textless outline pages, stray space glyphs, and tiny
+leading-block/part slicer guards.
+
+**[HUMAN] open:** re-parse (or re-import) *The Hot Zone* in-app and check the
+chapter/episode titles and an episode listen; older Sprint 4/5/6 checks still
+open. Parser diagnostics are CLI-visible now; surfacing warnings in the app
+preview needs an IPC/shared-type task.
+
+**Next:** Sprint 7 — release prep (licences screen/THIRD_PARTY espeak-ng GPL
+review, packaging, final checks). Rebuild debug/release exes with
+`--features tauri/custom-protocol` after `pnpm build`.
+
 ## 2026-12-26 — Fix: standalone exe showed "localhost refused to connect"
 
 **Report:** launching `src-tauri/target/release/bookcast-app.exe` opened a

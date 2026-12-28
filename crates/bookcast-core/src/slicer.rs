@@ -223,7 +223,7 @@ fn dp_plan(
                 if part_len == 0 {
                     continue;
                 }
-                if (part_len as f64) < DP_MIN_FRACTION * t && j > 0 {
+                if (part_len as f64) < DP_MIN_FRACTION * t {
                     continue;
                 }
                 if dp[p - 1][j] == inf {
@@ -457,15 +457,25 @@ pub fn plan_book(book: &CanonicalBook, opts: SliceOptions) -> EpisodePlan {
         if flat.is_empty() {
             continue;
         }
-        // Title base from the group's first section (or its body ordinal).
-        let first_sec = by_index[&group[0]];
-        let title_base = if !first_sec.heading.trim().is_empty() {
-            first_sec.heading.trim().to_string()
+        // Title base from the group's largest section (a tiny forward-merged
+        // section must not rename the chapter it was merged into).
+        let title_sec = group
+            .iter()
+            .filter_map(|i| by_index.get(i))
+            .max_by(|a, b| {
+                a.word_count()
+                    .cmp(&b.word_count())
+                    .then_with(|| b.index.cmp(&a.index))
+            })
+            .copied()
+            .unwrap_or(by_index[&group[0]]);
+        let title_base = if !title_sec.heading.trim().is_empty() {
+            title_sec.heading.trim().to_string()
         } else {
             let ord = body_ordinal
-                .get(&first_sec.index)
+                .get(&title_sec.index)
                 .copied()
-                .unwrap_or(first_sec.index + 1);
+                .unwrap_or(title_sec.index + 1);
             format!("Chapter {ord}")
         };
         let by_chapter = matches!(opts.mode, SliceMode::ByChapter);
@@ -638,6 +648,40 @@ mod tests {
                 ep.episode_number
             );
         }
+    }
+
+    #[test]
+    fn tiny_leading_block_and_tiny_part_are_not_isolated() {
+        let one_chapter = make_book(vec![vec![5, 1500, 500]]);
+        let plan = plan_book(&one_chapter, preset(1000));
+        assert!(
+            plan.episodes[0].word_count >= 1500,
+            "tiny leading block isolated: {:?}",
+            plan.episodes
+                .iter()
+                .map(|e| e.word_count)
+                .collect::<Vec<_>>()
+        );
+        assert_partition(&one_chapter, &plan, false);
+
+        let tiny_part = make_book(vec![vec![5], vec![300; 20]]);
+        let plan = plan_book(&tiny_part, preset(1000));
+        assert!(
+            plan.episodes.iter().all(|ep| ep.word_count >= 650),
+            "tiny part isolated: {:?}",
+            plan.episodes
+                .iter()
+                .map(|e| e.word_count)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            plan.episodes
+                .iter()
+                .all(|ep| ep.title.starts_with("Chapter 2")),
+            "tiny part renamed the merged chapter: {:?}",
+            plan.episodes.iter().map(|e| &e.title).collect::<Vec<_>>()
+        );
+        assert_partition(&tiny_part, &plan, false);
     }
 
     #[test]

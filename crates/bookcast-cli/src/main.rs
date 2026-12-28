@@ -24,7 +24,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage:
-  bookcast parse <file.epub> [-o out.json]
+  bookcast parse <file.epub|file.pdf> [-o out.json] [--sections]
   bookcast plan  <file.epub|file.json> [--preset short|standard|long]
                  [--minutes N] [--by-chapter] [--include-front-back] [--json]
   bookcast render <file.epub|file.json> --episode N
@@ -81,6 +81,7 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
 fn cmd_parse(args: &[String]) -> Result<(), String> {
     let mut input: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
+    let mut sections = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -88,6 +89,7 @@ fn cmd_parse(args: &[String]) -> Result<(), String> {
                 let flag = args[i].clone();
                 out = Some(PathBuf::from(take_value(args, &mut i, &flag)?));
             }
+            "--sections" => sections = true,
             other if !other.starts_with('-') && input.is_none() => {
                 input = Some(PathBuf::from(other));
             }
@@ -106,6 +108,9 @@ fn cmd_parse(args: &[String]) -> Result<(), String> {
         parse_epub_path(&input).map_err(|e| e.to_string())?
     };
     print_parse_summary(&book, &report);
+    if sections {
+        print_section_list(&book);
+    }
     let json = serde_json::to_string_pretty(&book).map_err(|e| e.to_string())?;
     match out {
         Some(path) => {
@@ -143,6 +148,52 @@ fn print_parse_summary(book: &CanonicalBook, report: &ParseReport) {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
+}
+
+fn print_section_list(book: &CanonicalBook) {
+    eprintln!("  #  kind   words  heading | first words ... last words");
+    for s in &book.sections {
+        let (first, last) = section_edge_words(s, 8, 6);
+        eprintln!(
+            "{:>3}  {:<5} {:>7}w  {} | {} ... {}",
+            s.index,
+            match s.kind {
+                SectionKind::Front => "front",
+                SectionKind::Body => "body",
+                SectionKind::Back => "back",
+            },
+            s.word_count(),
+            if s.heading.trim().is_empty() {
+                "(no heading)"
+            } else {
+                s.heading.trim()
+            },
+            first,
+            last
+        );
+    }
+}
+
+fn section_edge_words(
+    section: &bookcast_core::model::Section,
+    first_n: usize,
+    last_n: usize,
+) -> (String, String) {
+    let words: Vec<&str> = section
+        .blocks
+        .iter()
+        .filter_map(|b| b.text())
+        .flat_map(|t| t.split_whitespace())
+        .collect();
+    let first = words
+        .iter()
+        .take(first_n)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let start = words.len().saturating_sub(last_n);
+    let last = words[start..].join(" ");
+    (first, last)
 }
 
 fn load_book(path: &Path) -> Result<CanonicalBook, String> {
